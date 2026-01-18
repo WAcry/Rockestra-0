@@ -1,0 +1,9 @@
+{
+  "flow_name": "GetRecommendations",
+  "max_concurrency": 16,
+  "modules": [
+    "features",
+    "retrieval",
+    "ranking"
+  ]
+}

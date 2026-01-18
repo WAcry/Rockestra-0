@@ -1,0 +1,16 @@
+<Solution>
+  <Folder Name="/benchmarks/">
+    <Project Path="benchmarks/Rockestra.Benchmarks/Rockestra.Benchmarks.csproj" />
+  </Folder>
+  <Folder Name="/src/">
+    <Project Path="src/Rockestra.Cli/Rockestra.Cli.csproj" />
+    <Project Path="src/Rockestra.ConfigDsl/Rockestra.ConfigDsl.csproj" />
+    <Project Path="src/Rockestra.Core.Testing/Rockestra.Core.Testing.csproj" />
+    <Project Path="src/Rockestra.Core/Rockestra.Core.csproj" />
+    <Project Path="src/Rockestra.Tooling/Rockestra.Tooling.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Rockestra.Core.Tests/Rockestra.Core.Tests.csproj" />
+    <Project Path="tests/Rockestra.SmokeTests/Rockestra.SmokeTests.csproj" />
+  </Folder>
+</Solution>

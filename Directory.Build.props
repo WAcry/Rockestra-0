@@ -1,0 +1,8 @@
+<Project>
+  <PropertyGroup>
+    <Authors>David Zhang</Authors>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <RepositoryType>git</RepositoryType>
+    <PackageOutputPath>$(MSBuildThisFileDirectory)artifacts/packages/</PackageOutputPath>
+  </PropertyGroup>
+</Project>
