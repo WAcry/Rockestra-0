@@ -16,6 +16,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Rockestra.Cli\Rockestra.Cli.csproj" />
+    <ProjectReference Include="..\..\src\Rockestra.Core\Rockestra.Core.csproj" />
   </ItemGroup>
 
   <ItemGroup>

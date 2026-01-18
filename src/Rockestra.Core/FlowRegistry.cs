@@ -11,7 +11,7 @@ public sealed class FlowRegistry
         _flows = flows;
     }
 
-    public Func<FlowContext, ValueTask<Outcome<TOut>>> Get<TOut>(string flowId)
+    public Func<BlueprintContext, ValueTask<Outcome<TOut>>> Get<TOut>(string flowId)
     {
         ArgumentException.ThrowIfNullOrEmpty(flowId);
 
@@ -20,7 +20,7 @@ public sealed class FlowRegistry
             throw new KeyNotFoundException($"Flow id '{flowId}' is not registered.");
         }
 
-        if (flow is Func<FlowContext, ValueTask<Outcome<TOut>>> typed)
+        if (flow is Func<BlueprintContext, ValueTask<Outcome<TOut>>> typed)
         {
             return typed;
         }
@@ -35,7 +35,7 @@ public sealed class FlowRegistryBuilder
 
     public FlowRegistryBuilder Add<TOut>(
         string flowId,
-        Func<FlowContext, ValueTask<Outcome<TOut>>> blueprint)
+        Func<BlueprintContext, ValueTask<Outcome<TOut>>> blueprint)
     {
         ArgumentException.ThrowIfNullOrEmpty(flowId);
         ArgumentNullException.ThrowIfNull(blueprint);
@@ -50,6 +50,11 @@ public sealed class FlowRegistryBuilder
         return this;
     }
 
+    public FlowRegistryBuilder Flow<TOut>(
+        string flowId,
+        Func<BlueprintContext, ValueTask<Outcome<TOut>>> blueprint)
+        => Add(flowId, blueprint);
+
     public FlowRegistry Build()
     {
         var flows = _flows ?? throw new InvalidOperationException("This builder has already been built.");
@@ -57,4 +62,3 @@ public sealed class FlowRegistryBuilder
         return new FlowRegistry(flows.ToFrozenDictionary(StringComparer.Ordinal));
     }
 }
-
