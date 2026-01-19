@@ -6,7 +6,7 @@ public sealed class FlowContext
         IServiceProvider services,
         CancellationToken cancellationToken,
         DateTimeOffset deadline)
-        : this(services, cancellationToken, deadline, TimeProvider.System)
+        : this(services, cancellationToken, deadline, TimeProvider.System, EmptySlotPlanProvider.Instance)
     {
     }
 
@@ -15,9 +15,20 @@ public sealed class FlowContext
         CancellationToken cancellationToken,
         DateTimeOffset deadline,
         TimeProvider timeProvider)
+        : this(services, cancellationToken, deadline, timeProvider, EmptySlotPlanProvider.Instance)
+    {
+    }
+
+    public FlowContext(
+        IServiceProvider services,
+        CancellationToken cancellationToken,
+        DateTimeOffset deadline,
+        TimeProvider timeProvider,
+        ISlotPlanProvider slotPlans)
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(timeProvider);
+        ArgumentNullException.ThrowIfNull(slotPlans);
 
         if (deadline == default)
         {
@@ -28,6 +39,7 @@ public sealed class FlowContext
         CancellationToken = cancellationToken;
         Deadline = deadline;
         TimeProvider = timeProvider;
+        SlotPlans = slotPlans;
     }
 
     public IServiceProvider Services { get; }
@@ -37,5 +49,14 @@ public sealed class FlowContext
     public DateTimeOffset Deadline { get; }
 
     public TimeProvider TimeProvider { get; }
-}
 
+    public ISlotPlanProvider SlotPlans { get; }
+
+    private sealed class EmptySlotPlanProvider : ISlotPlanProvider
+    {
+        public static readonly EmptySlotPlanProvider Instance = new();
+
+        public ISlotPlan Get(string flowId, string slotId)
+            => throw new NotSupportedException("Slot execution requires an ISlotPlanProvider.");
+    }
+}

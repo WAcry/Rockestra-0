@@ -23,7 +23,7 @@ public sealed class FlowHost
 
         try
         {
-            var ctx = new BlueprintContext(flowContext, _modules);
+            var ctx = new BlueprintContext(flowId, flowContext, _modules);
             var outcomeTask = flow(ctx);
 
             if (!outcomeTask.IsCompletedSuccessfully)
@@ -51,4 +51,3 @@ public sealed class FlowHost
         }
     }
 }
-

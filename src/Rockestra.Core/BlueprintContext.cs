@@ -2,17 +2,22 @@ namespace Rockestra.Core;
 
 public readonly struct BlueprintContext
 {
+    private readonly string _flowId;
     private readonly FlowContext _flow;
     private readonly ModuleCatalog _modules;
 
-    internal BlueprintContext(FlowContext flow, ModuleCatalog modules)
+    internal BlueprintContext(string flowId, FlowContext flow, ModuleCatalog modules)
     {
+        ArgumentException.ThrowIfNullOrEmpty(flowId);
         ArgumentNullException.ThrowIfNull(flow);
         ArgumentNullException.ThrowIfNull(modules);
 
+        _flowId = flowId;
         _flow = flow;
         _modules = modules;
     }
+
+    public string FlowId => _flowId;
 
     public IServiceProvider Services => _flow.Services;
 
@@ -25,10 +30,10 @@ public readonly struct BlueprintContext
     public CallBuilder Call(string callId, string moduleTypeId)
         => new(callId, moduleTypeId, _flow, _modules);
 
-    public SlotPlaceholder Slot(string slotId)
+    public SlotBuilder Slot(string slotId)
     {
         ArgumentException.ThrowIfNullOrEmpty(slotId);
-        throw new NotSupportedException($"Slot '{slotId}' is not implemented yet. (TODO: M3)");
+        return new SlotBuilder(_flowId, slotId, _flow, _modules);
     }
 }
 
@@ -109,8 +114,4 @@ public readonly struct CallBuilderWithArgs<TArgs>
 
         return entry.ExecuteAsync(ctx);
     }
-}
-
-public readonly struct SlotPlaceholder
-{
 }
