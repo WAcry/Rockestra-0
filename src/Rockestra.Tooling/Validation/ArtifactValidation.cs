@@ -30,6 +30,7 @@ public sealed class ArtifactValidationResult
 public static class ArtifactValidator
 {
     private const string CodeMissingField = "RK1001";
+    private const string CodeUnknownField = "RK1002";
     private const string CodeIllegalSlotShape = "RK1101";
     private const string CodeUnknownFlowId = "RK2001";
     private const string CodeUnknownSlotId = "RK2002";
@@ -59,6 +60,8 @@ public static class ArtifactValidator
         ModuleCatalog catalog,
         List<ArtifactDiagnostic> diagnostics)
     {
+        ValidateUnknownFields(bundle, diagnostics);
+
         var baseArtifact = bundle.Base;
         if (baseArtifact is null)
         {
@@ -82,6 +85,24 @@ public static class ArtifactValidator
         if (bundle.Overlays is not null)
         {
             ValidateOverlays(bundle, registry, catalog, diagnostics);
+        }
+    }
+
+    private static void ValidateUnknownFields(ArtifactBundle bundle, List<ArtifactDiagnostic> diagnostics)
+    {
+        var unknownFields = bundle.UnknownFields;
+        if (unknownFields.Count == 0)
+        {
+            return;
+        }
+
+        var fields = unknownFields.ToArray();
+        Array.Sort(fields, static (a, b) => StringComparer.Ordinal.Compare(a.Path, b.Path));
+
+        for (var i = 0; i < fields.Length; i++)
+        {
+            var field = fields[i];
+            diagnostics.Add(Error(CodeUnknownField, field.Path, $"Unknown field '{field.Name}'."));
         }
     }
 

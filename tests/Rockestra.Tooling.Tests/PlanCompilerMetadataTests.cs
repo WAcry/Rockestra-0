@@ -54,11 +54,18 @@ public sealed class PlanCompilerMetadataTests
         var bundle1 = ArtifactBundleJson.Parse(json1);
         var bundle2 = ArtifactBundleJson.Parse(json2);
 
-        var compile1 = PlanCompiler.Compile(bundle1, catalog, blueprintVersion: "bp1");
+        var registry = new FlowRegistryBuilder()
+            .Flow<int>(
+                flowId: "f1",
+                declaredSlotIds: ["cg"],
+                blueprint: static ctx => new ValueTask<Outcome<int>>(Outcome<int>.Ok(0)))
+            .Build();
+
+        var compile1 = PlanCompiler.Compile(bundle1, registry, catalog, blueprintVersion: "bp1");
         Assert.False(compile1.HasErrors);
         var plan1 = compile1.Plan ?? throw new InvalidOperationException("Expected plan.");
 
-        var compile2 = PlanCompiler.Compile(bundle2, catalog, blueprintVersion: "bp1");
+        var compile2 = PlanCompiler.Compile(bundle2, registry, catalog, blueprintVersion: "bp1");
         Assert.False(compile2.HasErrors);
         var plan2 = compile2.Plan ?? throw new InvalidOperationException("Expected plan.");
 
@@ -88,7 +95,7 @@ public sealed class PlanCompilerMetadataTests
         }
         """);
 
-        var compile3 = PlanCompiler.Compile(changed, catalog, blueprintVersion: "bp1");
+        var compile3 = PlanCompiler.Compile(changed, registry, catalog, blueprintVersion: "bp1");
         Assert.False(compile3.HasErrors);
         var plan3 = compile3.Plan ?? throw new InvalidOperationException("Expected plan.");
 
@@ -149,8 +156,15 @@ public sealed class PlanCompilerMetadataTests
         }
         """);
 
-        var plan1 = PlanCompiler.Compile(bundle1, catalog, blueprintVersion: "bp1").Plan!;
-        var plan2 = PlanCompiler.Compile(bundle2, catalog, blueprintVersion: "bp2").Plan!;
+        var registry = new FlowRegistryBuilder()
+            .Flow<int>(
+                flowId: "f1",
+                declaredSlotIds: ["cg"],
+                blueprint: static ctx => new ValueTask<Outcome<int>>(Outcome<int>.Ok(0)))
+            .Build();
+
+        var plan1 = PlanCompiler.Compile(bundle1, registry, catalog, blueprintVersion: "bp1").Plan!;
+        var plan2 = PlanCompiler.Compile(bundle2, registry, catalog, blueprintVersion: "bp2").Plan!;
 
         var plans = new PlanManager(plan1);
 
@@ -165,4 +179,3 @@ public sealed class PlanCompilerMetadataTests
         Assert.Equal(plan2.Metadata.BlueprintVersion, plans.Active.Metadata.BlueprintVersion);
     }
 }
-

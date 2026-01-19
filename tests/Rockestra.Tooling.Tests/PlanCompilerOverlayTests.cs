@@ -119,13 +119,10 @@ public sealed class PlanCompilerOverlayTests
         }
         """);
 
-        var compile = PlanCompiler.Compile(bundle, catalog);
-        Assert.False(compile.HasErrors);
-        var plan = compile.Plan ?? throw new InvalidOperationException("Expected plan.");
-
         var registry = new FlowRegistryBuilder()
             .Flow<CallOutcome<int>[]>(
                 flowId: "f1",
+                declaredSlotIds: ["cg"],
                 async ctx =>
                 {
                     var outcomes = await ctx.Slot("cg")
@@ -135,6 +132,10 @@ public sealed class PlanCompilerOverlayTests
                     return Outcome<CallOutcome<int>[]>.Ok(outcomes);
                 })
             .Build();
+
+        var compile = PlanCompiler.Compile(bundle, registry, catalog);
+        Assert.False(compile.HasErrors);
+        var plan = compile.Plan ?? throw new InvalidOperationException("Expected plan.");
 
         var host = new FlowHost(registry, catalog);
 
@@ -226,13 +227,10 @@ public sealed class PlanCompilerOverlayTests
         }
         """);
 
-        var compile = PlanCompiler.Compile(bundle, catalog);
-        Assert.False(compile.HasErrors);
-        var plan = compile.Plan ?? throw new InvalidOperationException("Expected plan.");
-
         var registry = new FlowRegistryBuilder()
             .Flow<string>(
                 flowId: "f1",
+                declaredSlotIds: ["pipe"],
                 async ctx =>
                 {
                     var outcome = await ctx.Slot("pipe")
@@ -242,6 +240,10 @@ public sealed class PlanCompilerOverlayTests
                     return outcome;
                 })
             .Build();
+
+        var compile = PlanCompiler.Compile(bundle, registry, catalog);
+        Assert.False(compile.HasErrors);
+        var plan = compile.Plan ?? throw new InvalidOperationException("Expected plan.");
 
         var host = new FlowHost(registry, catalog);
 
@@ -310,10 +312,16 @@ public sealed class PlanCompilerOverlayTests
         }
         """);
 
-        var result = PlanCompiler.Compile(bundle, catalog);
+        var registry = new FlowRegistryBuilder()
+            .Flow<int>(
+                flowId: "f1",
+                declaredSlotIds: ["pipe"],
+                blueprint: static ctx => new ValueTask<Outcome<int>>(Outcome<int>.Ok(0)))
+            .Build();
+
+        var result = PlanCompiler.Compile(bundle, registry, catalog);
 
         Assert.True(result.HasErrors);
         Assert.Contains(result.Diagnostics, d => d is { Severity: PlanDiagnosticSeverity.Error, Code: "RK4301" });
     }
 }
-

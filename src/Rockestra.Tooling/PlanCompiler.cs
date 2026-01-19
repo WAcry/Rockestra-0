@@ -2,6 +2,7 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Rockestra.Core;
 
 namespace Rockestra.Tooling;
@@ -41,6 +42,8 @@ public static class PlanCompiler
     private const string CodeMissingCallId = "RK4003";
     private const string CodeMissingStepId = "RK4004";
     private const string CodeMissingModuleTypeId = "RK4005";
+    private const string CodeUnknownFlowId = "RK4006";
+    private const string CodeUnknownSlotId = "RK4007";
     private const string CodeParallelSignatureMismatch = "RK4101";
     private const string CodeParallelEmptyCalls = "RK4102";
     private const string CodePipelineTypeMismatch = "RK4201";
@@ -57,6 +60,7 @@ public static class PlanCompiler
         var options = new JsonSerializerOptions(JsonSerializerDefaults.Web)
         {
             PropertyNamingPolicy = SnakeCaseLowerNamingPolicy.Instance,
+            UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
         };
 
         return options;
@@ -119,9 +123,14 @@ public static class PlanCompiler
         return doc.RootElement.Clone();
     }
 
-    public static PlanCompilationResult Compile(ArtifactBundle bundle, ModuleCatalog catalog, string? blueprintVersion = null)
+    public static PlanCompilationResult Compile(
+        ArtifactBundle bundle,
+        FlowRegistry registry,
+        ModuleCatalog catalog,
+        string? blueprintVersion = null)
     {
         ArgumentNullException.ThrowIfNull(bundle);
+        ArgumentNullException.ThrowIfNull(registry);
         ArgumentNullException.ThrowIfNull(catalog);
 
         var resolvedBlueprintVersion = ResolveBlueprintVersion(blueprintVersion);
@@ -139,11 +148,24 @@ public static class PlanCompiler
             return new PlanCompilationResult(plan: null, diagnostics);
         }
 
+        ValidateRegistryReferences(bundle, registry, diagnostics);
+
         var builder = new PlanInstanceBuilder();
         var overlays = bundle.Overlays;
 
         foreach (var flowId in baseArtifact.Flows.Keys.OrderBy(static x => x, StringComparer.Ordinal))
         {
+            if (!string.IsNullOrEmpty(flowId) && !registry.Contains(flowId))
+            {
+                continue;
+            }
+
+            IReadOnlySet<string>? declaredSlotIds = null;
+            if (!string.IsNullOrEmpty(flowId) && registry.TryGetDeclaredSlotIds(flowId, out var declared))
+            {
+                declaredSlotIds = declared;
+            }
+
             var flow = baseArtifact.Flows[flowId];
             if (flow.Slots is null)
             {
@@ -152,6 +174,11 @@ public static class PlanCompiler
 
             foreach (var slotId in flow.Slots.Keys.OrderBy(static x => x, StringComparer.Ordinal))
             {
+                if (declaredSlotIds is not null && !string.IsNullOrEmpty(slotId) && !declaredSlotIds.Contains(slotId))
+                {
+                    continue;
+                }
+
                 var slot = flow.Slots[slotId];
                 var plan = CompileSlot(flowId, slotId, slot, overlays, catalog, diagnostics);
                 if (plan is not null)
@@ -177,6 +204,123 @@ public static class PlanCompiler
             artifactId: baseArtifact.ArtifactId);
 
         return new PlanCompilationResult(builder.Build(metadata), diagnostics);
+    }
+
+    private static void ValidateRegistryReferences(
+        ArtifactBundle bundle,
+        FlowRegistry registry,
+        List<PlanDiagnostic> diagnostics)
+    {
+        var baseFlows = bundle.Base?.Flows;
+        if (baseFlows is not null)
+        {
+            foreach (var flowId in baseFlows.Keys.OrderBy(static x => x, StringComparer.Ordinal))
+            {
+                if (string.IsNullOrEmpty(flowId))
+                {
+                    continue;
+                }
+
+                if (!registry.Contains(flowId))
+                {
+                    diagnostics.Add(new PlanDiagnostic(
+                        Severity: PlanDiagnosticSeverity.Error,
+                        Code: CodeUnknownFlowId,
+                        Message: $"Unknown flow_id '{flowId}'.",
+                        Path: $"$.base.flows.{flowId}"));
+                    continue;
+                }
+
+                if (!registry.TryGetDeclaredSlotIds(flowId, out var declaredSlotIds))
+                {
+                    continue;
+                }
+
+                var flow = baseFlows[flowId];
+                if (flow.Slots is null)
+                {
+                    continue;
+                }
+
+                foreach (var slotId in flow.Slots.Keys.OrderBy(static x => x, StringComparer.Ordinal))
+                {
+                    if (string.IsNullOrEmpty(slotId))
+                    {
+                        continue;
+                    }
+
+                    if (!declaredSlotIds.Contains(slotId))
+                    {
+                        diagnostics.Add(new PlanDiagnostic(
+                            Severity: PlanDiagnosticSeverity.Error,
+                            Code: CodeUnknownSlotId,
+                            Message: $"Unknown slot_id '{slotId}' for flow_id '{flowId}'.",
+                            Path: $"$.base.flows.{flowId}.slots.{slotId}"));
+                    }
+                }
+            }
+        }
+
+        var overlays = bundle.Overlays;
+        if (overlays is null || overlays.Count == 0)
+        {
+            return;
+        }
+
+        for (var i = 0; i < overlays.Count; i++)
+        {
+            var flows = overlays[i].Flows;
+            if (flows is null)
+            {
+                continue;
+            }
+
+            foreach (var flowId in flows.Keys.OrderBy(static x => x, StringComparer.Ordinal))
+            {
+                if (string.IsNullOrEmpty(flowId))
+                {
+                    continue;
+                }
+
+                if (!registry.Contains(flowId))
+                {
+                    diagnostics.Add(new PlanDiagnostic(
+                        Severity: PlanDiagnosticSeverity.Error,
+                        Code: CodeUnknownFlowId,
+                        Message: $"Unknown flow_id '{flowId}'.",
+                        Path: $"$.overlays[{i}].flows.{flowId}"));
+                    continue;
+                }
+
+                if (!registry.TryGetDeclaredSlotIds(flowId, out var declaredSlotIds))
+                {
+                    continue;
+                }
+
+                var flow = flows[flowId];
+                if (flow.Slots is null)
+                {
+                    continue;
+                }
+
+                foreach (var slotId in flow.Slots.Keys.OrderBy(static x => x, StringComparer.Ordinal))
+                {
+                    if (string.IsNullOrEmpty(slotId))
+                    {
+                        continue;
+                    }
+
+                    if (!declaredSlotIds.Contains(slotId))
+                    {
+                        diagnostics.Add(new PlanDiagnostic(
+                            Severity: PlanDiagnosticSeverity.Error,
+                            Code: CodeUnknownSlotId,
+                            Message: $"Unknown slot_id '{slotId}' for flow_id '{flowId}'.",
+                            Path: $"$.overlays[{i}].flows.{flowId}.slots.{slotId}"));
+                    }
+                }
+            }
+        }
     }
 
     private static string ResolveBlueprintVersion(string? blueprintVersion)
@@ -588,7 +732,7 @@ public static class PlanCompiler
                     Severity: PlanDiagnosticSeverity.Error,
                     Code: CodeArgsBindingFailed,
                     Message: $"Failed to bind args for module_type_id='{moduleTypeId}'. {ex.Message}",
-                    Path: argsPath));
+                    Path: GetArgsErrorPath(argsPath, ex)));
                 return null;
             }
 
@@ -838,7 +982,7 @@ public static class PlanCompiler
                     Severity: PlanDiagnosticSeverity.Error,
                     Code: CodeArgsBindingFailed,
                     Message: $"Failed to bind args for module_type_id='{moduleTypeId}'. {ex.Message}",
-                    Path: argsPath));
+                    Path: GetArgsErrorPath(argsPath, ex)));
                 return null;
             }
 
@@ -882,5 +1026,21 @@ public static class PlanCompiler
             ?? throw new MissingMethodException(builderType.FullName, "Build");
 
         return (ISlotPlan)build.Invoke(builder, parameters: null)!;
+    }
+
+    private static string GetArgsErrorPath(string argsPath, Exception ex)
+    {
+        if (ex is not JsonException jsonEx)
+        {
+            return argsPath;
+        }
+
+        var jsonPath = jsonEx.Path;
+        if (string.IsNullOrEmpty(jsonPath) || jsonPath.Length == 1 || jsonPath[0] != '$')
+        {
+            return argsPath;
+        }
+
+        return argsPath + jsonPath[1..];
     }
 }

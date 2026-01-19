@@ -71,17 +71,10 @@ public sealed class PlanManagerSwitchingTests
         }
         """);
 
-        var compile1 = PlanCompiler.Compile(bundle1, catalog);
-        Assert.False(compile1.HasErrors);
-
-        var compile2 = PlanCompiler.Compile(bundle2, catalog);
-        Assert.False(compile2.HasErrors);
-
-        var plans = new PlanManager(compile1.Plan);
-
         var registry = new FlowRegistryBuilder()
             .Flow<int>(
                 flowId: "f1",
+                declaredSlotIds: ["cg"],
                 async ctx =>
                 {
                     var outcomes = await ctx.Slot("cg")
@@ -91,6 +84,14 @@ public sealed class PlanManagerSwitchingTests
                     return outcomes[0].Outcome;
                 })
             .Build();
+
+        var compile1 = PlanCompiler.Compile(bundle1, registry, catalog);
+        Assert.False(compile1.HasErrors);
+
+        var compile2 = PlanCompiler.Compile(bundle2, registry, catalog);
+        Assert.False(compile2.HasErrors);
+
+        var plans = new PlanManager(compile1.Plan);
 
         var host = new FlowHost(registry, catalog);
 
@@ -131,7 +132,7 @@ public sealed class PlanManagerSwitchingTests
         }
         """);
 
-        var badCompile = PlanCompiler.Compile(badBundle, catalog);
+        var badCompile = PlanCompiler.Compile(badBundle, registry, catalog);
         Assert.True(badCompile.HasErrors);
         Assert.False(plans.TryActivate(badCompile.Plan));
 
@@ -140,4 +141,3 @@ public sealed class PlanManagerSwitchingTests
         Assert.Equal(2, v3.Value);
     }
 }
-

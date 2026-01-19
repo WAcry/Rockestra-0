@@ -54,13 +54,10 @@ public sealed class PlanCompilerArgsJsonNamingPolicyTests
         }
         """);
 
-        var compile = PlanCompiler.Compile(bundle, catalog);
-        Assert.False(compile.HasErrors);
-        var plan = compile.Plan ?? throw new InvalidOperationException("Expected plan.");
-
         var registry = new FlowRegistryBuilder()
             .Flow<string>(
                 flowId: "f1",
+                declaredSlotIds: ["cg"],
                 async ctx =>
                 {
                     var outcomes = await ctx.Slot("cg")
@@ -70,6 +67,10 @@ public sealed class PlanCompilerArgsJsonNamingPolicyTests
                     return outcomes[0].Outcome;
                 })
             .Build();
+
+        var compile = PlanCompiler.Compile(bundle, registry, catalog);
+        Assert.False(compile.HasErrors);
+        var plan = compile.Plan ?? throw new InvalidOperationException("Expected plan.");
 
         var host = new FlowHost(registry, catalog);
 
@@ -85,4 +86,3 @@ public sealed class PlanCompilerArgsJsonNamingPolicyTests
         Assert.Equal("k:123", outcome.Value);
     }
 }
-

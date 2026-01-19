@@ -1,5 +1,6 @@
 using Rockestra.Core;
 using Rockestra.Tooling;
+using System.Text.Json;
 
 namespace Rockestra.Cli;
 
@@ -14,7 +15,7 @@ public static class Program
             Console.WriteLine("Usage:");
             Console.WriteLine("  rockestra --version");
             Console.WriteLine("  rockestra normalize <bundle.json>");
-            Console.WriteLine("  rockestra validate <bundle.json>");
+            Console.WriteLine("  rockestra validate <bundle.json> [--manifest <manifest.json>]");
             return 0;
         }
 
@@ -56,19 +57,71 @@ public static class Program
 
     private static int RunValidate(string[] args)
     {
-        if (args.Length != 2)
+        if (args.Length < 2)
         {
-            Console.Error.WriteLine("Usage: rockestra validate <bundle.json>");
+            Console.Error.WriteLine("Usage: rockestra validate <bundle.json> [--manifest <manifest.json>]");
             return 2;
         }
 
         try
         {
-            var input = File.ReadAllText(args[1]);
+            string? bundlePath = null;
+            string? manifestPath = null;
+
+            for (var i = 1; i < args.Length; i++)
+            {
+                var arg = args[i];
+
+                if (arg == "--manifest")
+                {
+                    if (i + 1 >= args.Length)
+                    {
+                        Console.Error.WriteLine("Missing value for --manifest.");
+                        return 2;
+                    }
+
+                    manifestPath = args[++i];
+                    continue;
+                }
+
+                if (arg.Length != 0 && arg[0] == '-')
+                {
+                    Console.Error.WriteLine($"Unknown option: {arg}");
+                    return 2;
+                }
+
+                if (bundlePath is null)
+                {
+                    bundlePath = arg;
+                    continue;
+                }
+
+                Console.Error.WriteLine("Usage: rockestra validate <bundle.json> [--manifest <manifest.json>]");
+                return 2;
+            }
+
+            if (bundlePath is null)
+            {
+                Console.Error.WriteLine("Usage: rockestra validate <bundle.json> [--manifest <manifest.json>]");
+                return 2;
+            }
+
+            var input = File.ReadAllText(bundlePath);
             var bundle = ArtifactBundleJson.Parse(input);
 
-            var registry = BuildSchemaOnlyFlowRegistry(bundle);
-            var catalog = BuildSchemaOnlyModuleCatalog(bundle);
+            FlowRegistry registry;
+            ModuleCatalog catalog;
+
+            if (manifestPath is null)
+            {
+                registry = BuildSchemaOnlyFlowRegistry(bundle);
+                catalog = BuildSchemaOnlyModuleCatalog(bundle);
+            }
+            else
+            {
+                var manifest = File.ReadAllText(manifestPath);
+                BuildManifestRegistryAndCatalog(manifest, out registry, out catalog);
+            }
 
             var result = ArtifactValidator.Validate(bundle, registry, catalog);
 
@@ -268,6 +321,133 @@ public static class Program
         }
 
         return builder.Build();
+    }
+
+    private static void BuildManifestRegistryAndCatalog(string json, out FlowRegistry registry, out ModuleCatalog catalog)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(json);
+
+        using var doc = JsonDocument.Parse(json, new JsonDocumentOptions
+        {
+            CommentHandling = JsonCommentHandling.Skip,
+            AllowTrailingCommas = true,
+        });
+
+        var root = doc.RootElement;
+        if (root.ValueKind != JsonValueKind.Object)
+        {
+            throw new JsonException("Validation manifest root must be a JSON object.");
+        }
+
+        var flowSlots = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+
+        if (root.TryGetProperty("flows", out var flowsElement) && flowsElement.ValueKind != JsonValueKind.Null)
+        {
+            if (flowsElement.ValueKind != JsonValueKind.Object)
+            {
+                throw new JsonException("'flows' must be a JSON object.");
+            }
+
+            foreach (var flowProp in flowsElement.EnumerateObject())
+            {
+                var flowId = flowProp.Name;
+                if (string.IsNullOrEmpty(flowId))
+                {
+                    continue;
+                }
+
+                if (!flowSlots.TryGetValue(flowId, out var slots))
+                {
+                    slots = new HashSet<string>(StringComparer.Ordinal);
+                    flowSlots.Add(flowId, slots);
+                }
+
+                var flow = flowProp.Value;
+                if (flow.ValueKind == JsonValueKind.Null)
+                {
+                    continue;
+                }
+
+                if (flow.ValueKind != JsonValueKind.Object)
+                {
+                    throw new JsonException("Flow entry must be a JSON object.");
+                }
+
+                if (!flow.TryGetProperty("slots", out var slotsElement) || slotsElement.ValueKind == JsonValueKind.Null)
+                {
+                    continue;
+                }
+
+                if (slotsElement.ValueKind != JsonValueKind.Array)
+                {
+                    throw new JsonException("'slots' must be a JSON array.");
+                }
+
+                foreach (var slotItem in slotsElement.EnumerateArray())
+                {
+                    if (slotItem.ValueKind != JsonValueKind.String)
+                    {
+                        throw new JsonException("'slots' items must be strings.");
+                    }
+
+                    var slotId = slotItem.GetString();
+                    if (!string.IsNullOrEmpty(slotId))
+                    {
+                        slots.Add(slotId);
+                    }
+                }
+            }
+        }
+
+        var moduleTypeIds = new HashSet<string>(StringComparer.Ordinal);
+
+        if (root.TryGetProperty("modules", out var modulesElement) && modulesElement.ValueKind != JsonValueKind.Null)
+        {
+            if (modulesElement.ValueKind != JsonValueKind.Array)
+            {
+                throw new JsonException("'modules' must be a JSON array.");
+            }
+
+            foreach (var moduleItem in modulesElement.EnumerateArray())
+            {
+                if (moduleItem.ValueKind != JsonValueKind.String)
+                {
+                    throw new JsonException("'modules' items must be strings.");
+                }
+
+                var moduleTypeId = moduleItem.GetString();
+                if (!string.IsNullOrEmpty(moduleTypeId))
+                {
+                    moduleTypeIds.Add(moduleTypeId);
+                }
+            }
+        }
+
+        var registryBuilder = new FlowRegistryBuilder();
+
+        foreach (var (flowId, slots) in flowSlots)
+        {
+            registryBuilder.Flow<int>(
+                flowId: flowId,
+                declaredSlotIds: slots.OrderBy(static x => x, StringComparer.Ordinal).ToArray(),
+                blueprint: static ctx => new ValueTask<Outcome<int>>(Outcome<int>.Ok(0)));
+        }
+
+        registry = registryBuilder.Build();
+
+        var catalogBuilder = new ModuleCatalogBuilder();
+        var module = new SchemaOnlyModule();
+
+        foreach (var moduleTypeId in moduleTypeIds.OrderBy(static x => x, StringComparer.Ordinal))
+        {
+            catalogBuilder.AddSingleton<SchemaOnlyModule, int, int, int>(
+                moduleTypeId: moduleTypeId,
+                kind: "tooling",
+                semantics: ModuleSemantics.Idempotent,
+                module);
+        }
+
+        catalog = catalogBuilder.Build();
     }
 
     private sealed class SchemaOnlyModule : IModule<int, int, int>
