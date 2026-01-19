@@ -496,6 +496,7 @@ public static class PlanCompiler
         }
 
         Dictionary<string, ArtifactCall>? additions = null;
+        List<string>? addedOrder = null;
 
         for (var i = 0; i < overlaySlots.Count; i++)
         {
@@ -504,6 +505,8 @@ public static class PlanCompiler
             {
                 continue;
             }
+
+            List<string>? newIds = null;
 
             foreach (var (callId, overrideValue) in overrides)
             {
@@ -519,6 +522,7 @@ public static class PlanCompiler
                 }
 
                 additions ??= new Dictionary<string, ArtifactCall>(StringComparer.Ordinal);
+                addedOrder ??= new List<string>();
 
                 if (additions.TryGetValue(callId, out var existing))
                 {
@@ -527,7 +531,14 @@ public static class PlanCompiler
                 else
                 {
                     additions[callId] = NewCallFromOverride(callId, overrideValue);
+                    (newIds ??= new List<string>()).Add(callId);
                 }
+            }
+
+            if (newIds is not null)
+            {
+                newIds.Sort(StringComparer.Ordinal);
+                addedOrder!.AddRange(newIds);
             }
         }
 
@@ -536,15 +547,12 @@ public static class PlanCompiler
             return effectiveBaseCalls;
         }
 
-        var addedIds = additions.Keys.ToArray();
-        Array.Sort(addedIds, StringComparer.Ordinal);
-
         var combined = new List<ArtifactCall>(effectiveBaseCalls.Length + additions.Count);
         combined.AddRange(effectiveBaseCalls);
 
-        for (var i = 0; i < addedIds.Length; i++)
+        for (var i = 0; i < addedOrder!.Count; i++)
         {
-            combined.Add(additions[addedIds[i]]);
+            combined.Add(additions[addedOrder[i]]);
         }
 
         return combined;
@@ -555,7 +563,7 @@ public static class PlanCompiler
         {
             Use = overrideValue.Use ?? call.Use,
             Enabled = overrideValue.Enabled ?? call.Enabled,
-            Args = overrideValue.Args ?? call.Args,
+            Args = MergeArgs(call.Args, overrideValue.Args),
             Policies = MergePolicies(call.Policies, overrideValue.Policies),
         };
 
@@ -564,7 +572,7 @@ public static class PlanCompiler
             CallId: callId,
             Use: overrideValue.Use,
             Enabled: overrideValue.Enabled ?? true,
-            Args: overrideValue.Args,
+            Args: MergeArgs(baseArgs: null, overrideValue.Args),
             Policies: overrideValue.Policies);
 
     private static IReadOnlyList<ArtifactStep> ApplyStepOverrides(
@@ -628,7 +636,7 @@ public static class PlanCompiler
         {
             Use = overrideValue.Use ?? step.Use,
             Enabled = overrideValue.Enabled ?? step.Enabled,
-            Args = overrideValue.Args ?? step.Args,
+            Args = MergeArgs(step.Args, overrideValue.Args),
             Policies = MergePolicies(step.Policies, overrideValue.Policies),
         };
 
@@ -1291,6 +1299,29 @@ public static class PlanCompiler
         return current ?? 0;
     }
 
+    private static JsonElement? MergeArgs(JsonElement? baseArgs, JsonElement? overrideArgs)
+    {
+        if (overrideArgs is null)
+        {
+            return baseArgs;
+        }
+
+        if (baseArgs is null)
+        {
+            return CanonicalizeJsonElement(overrideArgs.Value);
+        }
+
+        var baseJson = baseArgs.Value;
+        var overrideJson = overrideArgs.Value;
+
+        if (baseJson.ValueKind != JsonValueKind.Object || overrideJson.ValueKind != JsonValueKind.Object)
+        {
+            return CanonicalizeJsonElement(overrideJson);
+        }
+
+        return MergeObjectDeep(baseJson, overrideJson);
+    }
+
     private static JsonElement? MergePolicies(JsonElement? basePolicies, JsonElement? overridePolicies)
     {
         if (overridePolicies is null)
@@ -1312,6 +1343,68 @@ public static class PlanCompiler
         }
 
         return MergeObject(baseJson, overrideJson);
+    }
+
+    private static JsonElement CanonicalizeJsonElement(JsonElement element)
+    {
+        if (element.ValueKind is not (JsonValueKind.Object or JsonValueKind.Array))
+        {
+            return element;
+        }
+
+        var buffer = new ArrayBufferWriter<byte>(1024);
+        using var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions
+        {
+            Indented = false,
+        });
+
+        WriteCanonicalJsonElement(writer, element);
+        writer.Flush();
+
+        using var doc = JsonDocument.Parse(buffer.WrittenMemory);
+        return doc.RootElement.Clone();
+    }
+
+    private static void WriteCanonicalJsonElement(Utf8JsonWriter writer, JsonElement element)
+    {
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.Object:
+            {
+                var merged = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+
+                foreach (var prop in element.EnumerateObject())
+                {
+                    merged[prop.Name] = prop.Value;
+                }
+
+                var keys = merged.Keys.ToArray();
+                Array.Sort(keys, StringComparer.Ordinal);
+
+                writer.WriteStartObject();
+                for (var i = 0; i < keys.Length; i++)
+                {
+                    var name = keys[i];
+                    writer.WritePropertyName(name);
+                    WriteCanonicalJsonElement(writer, merged[name]);
+                }
+                writer.WriteEndObject();
+                break;
+            }
+            case JsonValueKind.Array:
+            {
+                writer.WriteStartArray();
+                foreach (var item in element.EnumerateArray())
+                {
+                    WriteCanonicalJsonElement(writer, item);
+                }
+                writer.WriteEndArray();
+                break;
+            }
+            default:
+                element.WriteTo(writer);
+                break;
+        }
     }
 
     private static JsonElement MergeObject(JsonElement baseObject, JsonElement overrideObject)
@@ -1352,6 +1445,52 @@ public static class PlanCompiler
             var name = keys[i];
             writer.WritePropertyName(name);
             merged[name].WriteTo(writer);
+        }
+        writer.WriteEndObject();
+        writer.Flush();
+
+        using var doc = JsonDocument.Parse(buffer.WrittenMemory);
+        return doc.RootElement.Clone();
+    }
+
+    private static JsonElement MergeObjectDeep(JsonElement baseObject, JsonElement overrideObject)
+    {
+        var merged = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+
+        foreach (var prop in baseObject.EnumerateObject())
+        {
+            merged[prop.Name] = prop.Value;
+        }
+
+        foreach (var prop in overrideObject.EnumerateObject())
+        {
+            if (merged.TryGetValue(prop.Name, out var existing) &&
+                existing.ValueKind == JsonValueKind.Object &&
+                prop.Value.ValueKind == JsonValueKind.Object)
+            {
+                merged[prop.Name] = MergeObjectDeep(existing, prop.Value);
+            }
+            else
+            {
+                merged[prop.Name] = prop.Value;
+            }
+        }
+
+        var keys = merged.Keys.ToArray();
+        Array.Sort(keys, StringComparer.Ordinal);
+
+        var buffer = new ArrayBufferWriter<byte>(1024);
+        using var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions
+        {
+            Indented = false,
+        });
+
+        writer.WriteStartObject();
+        for (var i = 0; i < keys.Length; i++)
+        {
+            var name = keys[i];
+            writer.WritePropertyName(name);
+            WriteCanonicalJsonElement(writer, merged[name]);
         }
         writer.WriteEndObject();
         writer.Flush();
