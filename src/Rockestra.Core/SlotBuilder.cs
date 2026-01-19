@@ -357,7 +357,7 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                     return new ValueTask<Outcome<TOut>>(task.Result);
                 }
 
-                return AwaitWithTimeoutAsync(task, attemptCts, timeoutMs, timeoutCode, slotBulkhead, limitBulkhead);
+                return AwaitWithTimeoutAsync(task, attemptCts, flow.TimeProvider, timeoutMs, timeoutCode, slotBulkhead, limitBulkhead);
             }
             catch (OperationCanceledException)
             {
@@ -382,6 +382,7 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             static async ValueTask<Outcome<TOut>> AwaitWithTimeoutAsync(
                 ValueTask<Outcome<TOut>> task,
                 CancellationTokenSource attemptCts,
+                TimeProvider timeProvider,
                 int timeoutMs,
                 string timeoutCode,
                 BulkheadLimiter? slotBulkhead,
@@ -391,7 +392,10 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                 try
                 {
                     var moduleTask = task.AsTask();
-                    var completed = await Task.WhenAny(moduleTask, Task.Delay(timeoutMs)).ConfigureAwait(false);
+                    var completed = await Task.WhenAny(
+                            moduleTask,
+                            Task.Delay(TimeSpan.FromMilliseconds(timeoutMs), timeProvider, CancellationToken.None))
+                        .ConfigureAwait(false);
                     if (completed == moduleTask)
                     {
                         return await moduleTask.ConfigureAwait(false);

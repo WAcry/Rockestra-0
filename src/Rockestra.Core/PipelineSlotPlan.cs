@@ -417,7 +417,7 @@ public static class PipelineSlotPlan
                 return new ValueTask<Outcome<TOut>>(task.Result);
             }
 
-            return AwaitWithTimeoutAsync(task, attemptCts, effectiveTimeoutMs, timeoutCode, slotBulkhead, limitBulkhead);
+            return AwaitWithTimeoutAsync(task, attemptCts, flow.TimeProvider, effectiveTimeoutMs, timeoutCode, slotBulkhead, limitBulkhead);
         }
         catch (OperationCanceledException)
         {
@@ -442,6 +442,7 @@ public static class PipelineSlotPlan
         static async ValueTask<Outcome<TOut>> AwaitWithTimeoutAsync(
             ValueTask<Outcome<TOut>> task,
             CancellationTokenSource attemptCts,
+            TimeProvider timeProvider,
             int timeoutMs,
             string timeoutCode,
             BulkheadLimiter? slotBulkhead,
@@ -451,7 +452,10 @@ public static class PipelineSlotPlan
             try
             {
                 var moduleTask = task.AsTask();
-                var completed = await Task.WhenAny(moduleTask, Task.Delay(timeoutMs)).ConfigureAwait(false);
+                var completed = await Task.WhenAny(
+                        moduleTask,
+                        Task.Delay(TimeSpan.FromMilliseconds(timeoutMs), timeProvider, CancellationToken.None))
+                    .ConfigureAwait(false);
                 if (completed == moduleTask)
                 {
                     return await moduleTask.ConfigureAwait(false);

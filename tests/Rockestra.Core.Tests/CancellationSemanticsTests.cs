@@ -1,3 +1,5 @@
+using Rockestra.Core.Testing;
+
 namespace Rockestra.Core.Tests;
 
 public sealed class CancellationSemanticsTests
@@ -240,6 +242,7 @@ public sealed class CancellationSemanticsTests
     public async Task ParallelSlot_timeout_requests_best_effort_attempt_cancellation()
     {
         var module = new HangUntilCanceledModule();
+        var time = new ManualTimeProvider(new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero));
 
         var catalog = new ModuleCatalogBuilder()
             .AddSingleton<HangUntilCanceledModule, NoArgs, int, int>(
@@ -259,7 +262,7 @@ public sealed class CancellationSemanticsTests
                         moduleTypeId: "hang",
                         args: new NoArgs(),
                         enabled: true,
-                        policy: new CallPolicy(timeoutMs: 10, gate: default, bulkhead: default, memo: default))
+                        policy: new CallPolicy(timeoutMs: 5_000, gate: default, bulkhead: default, memo: default))
                     .Build())
             .Build();
 
@@ -281,11 +284,14 @@ public sealed class CancellationSemanticsTests
         var flow = new FlowContext(
             services: new EmptyServiceProvider(),
             cancellationToken: CancellationToken.None,
-            deadline: DateTimeOffset.UtcNow.AddSeconds(10),
-            timeProvider: TimeProvider.System,
+            deadline: time.GetUtcNow().AddSeconds(30),
+            timeProvider: time,
             slotPlans);
 
-        var outcome = await host.ExecuteAsync<CallOutcome<int>[]>("f1", flow);
+        var outcomeTask = host.ExecuteAsync<CallOutcome<int>[]>("f1", flow).AsTask();
+        await Task.Yield();
+        time.Advance(TimeSpan.FromSeconds(5));
+        var outcome = await outcomeTask.WaitAsync(TimeSpan.FromSeconds(1));
 
         Assert.True(outcome.IsOk);
         Assert.Equal(OutcomeKind.Timeout, outcome.Value[0].Outcome.Kind);
@@ -298,6 +304,7 @@ public sealed class CancellationSemanticsTests
     public async Task PipelineSlot_timeout_requests_best_effort_attempt_cancellation()
     {
         var module = new HangUntilCanceledModule();
+        var time = new ManualTimeProvider(new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero));
 
         var catalog = new ModuleCatalogBuilder()
             .AddSingleton<HangUntilCanceledModule, NoArgs, int, int>(
@@ -316,7 +323,7 @@ public sealed class CancellationSemanticsTests
                         "s1",
                         moduleTypeId: "hang",
                         args: new NoArgs(),
-                        policy: new CallPolicy(timeoutMs: 10, gate: default, bulkhead: default, memo: default))
+                        policy: new CallPolicy(timeoutMs: 5_000, gate: default, bulkhead: default, memo: default))
                     .Build())
             .Build();
 
@@ -333,11 +340,14 @@ public sealed class CancellationSemanticsTests
         var flow = new FlowContext(
             services: new EmptyServiceProvider(),
             cancellationToken: CancellationToken.None,
-            deadline: DateTimeOffset.UtcNow.AddSeconds(10),
-            timeProvider: TimeProvider.System,
+            deadline: time.GetUtcNow().AddSeconds(30),
+            timeProvider: time,
             slotPlans);
 
-        var outcome = await host.ExecuteAsync<int>("f1", flow);
+        var outcomeTask = host.ExecuteAsync<int>("f1", flow).AsTask();
+        await Task.Yield();
+        time.Advance(TimeSpan.FromSeconds(5));
+        var outcome = await outcomeTask.WaitAsync(TimeSpan.FromSeconds(1));
 
         Assert.Equal(OutcomeKind.Timeout, outcome.Kind);
         Assert.Equal("timeout", outcome.Code);

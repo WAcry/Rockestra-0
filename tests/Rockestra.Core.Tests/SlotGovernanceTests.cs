@@ -1,5 +1,7 @@
 namespace Rockestra.Core.Tests;
 
+using Rockestra.Core.Testing;
+
 public sealed class SlotGovernanceTests
 {
     private sealed class EmptyServiceProvider : IServiceProvider
@@ -201,6 +203,7 @@ public sealed class SlotGovernanceTests
     public async Task ParallelSlot_times_out_with_timeout_code_when_call_timeout_clamps_under_deadline()
     {
         var mod = new DelayModule();
+        var time = new ManualTimeProvider(new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero));
 
         var catalog = new ModuleCatalogBuilder()
             .AddSingleton<DelayModule, DelayArgs, int, int>(
@@ -215,7 +218,7 @@ public sealed class SlotGovernanceTests
                 flowId: "f1",
                 slotPlan: ParallelSlotPlan
                     .Create<int, int>(slotId: "cg", maxConcurrency: 0)
-                    .Call("c1", moduleTypeId: "delay", args: new DelayArgs(DelayMs: 200), enabled: true, policy: new CallPolicy(timeoutMs: 30, gate: default, bulkhead: default, memo: default))
+                    .Call("c1", moduleTypeId: "delay", args: new DelayArgs(DelayMs: 60_000), enabled: true, policy: new CallPolicy(timeoutMs: 5_000, gate: default, bulkhead: default, memo: default))
                     .Build())
             .Build();
 
@@ -237,11 +240,14 @@ public sealed class SlotGovernanceTests
         var flow = new FlowContext(
             services: new EmptyServiceProvider(),
             cancellationToken: CancellationToken.None,
-            deadline: DateTimeOffset.UtcNow.AddSeconds(10),
-            timeProvider: TimeProvider.System,
+            deadline: time.GetUtcNow().AddSeconds(30),
+            timeProvider: time,
             slotPlans);
 
-        var outcome = await host.ExecuteAsync<CallOutcome<int>[]>("f1", flow);
+        var outcomeTask = host.ExecuteAsync<CallOutcome<int>[]>("f1", flow).AsTask();
+        await Task.Yield();
+        time.Advance(TimeSpan.FromSeconds(5));
+        var outcome = await outcomeTask.WaitAsync(TimeSpan.FromSeconds(1));
 
         Assert.True(outcome.IsOk);
         Assert.Equal(OutcomeKind.Timeout, outcome.Value[0].Outcome.Kind);
@@ -252,6 +258,7 @@ public sealed class SlotGovernanceTests
     public async Task ParallelSlot_times_out_with_deadline_timeout_code_when_deadline_clamps_under_call_timeout()
     {
         var mod = new DelayModule();
+        var time = new ManualTimeProvider(new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero));
 
         var catalog = new ModuleCatalogBuilder()
             .AddSingleton<DelayModule, DelayArgs, int, int>(
@@ -266,7 +273,7 @@ public sealed class SlotGovernanceTests
                 flowId: "f1",
                 slotPlan: ParallelSlotPlan
                     .Create<int, int>(slotId: "cg", maxConcurrency: 0)
-                    .Call("c1", moduleTypeId: "delay", args: new DelayArgs(DelayMs: 1000), enabled: true, policy: new CallPolicy(timeoutMs: 1000, gate: default, bulkhead: default, memo: default))
+                    .Call("c1", moduleTypeId: "delay", args: new DelayArgs(DelayMs: 60_000), enabled: true, policy: new CallPolicy(timeoutMs: 10_000, gate: default, bulkhead: default, memo: default))
                     .Build())
             .Build();
 
@@ -288,11 +295,14 @@ public sealed class SlotGovernanceTests
         var flow = new FlowContext(
             services: new EmptyServiceProvider(),
             cancellationToken: CancellationToken.None,
-            deadline: DateTimeOffset.UtcNow.AddMilliseconds(250),
-            timeProvider: TimeProvider.System,
+            deadline: time.GetUtcNow().AddSeconds(5),
+            timeProvider: time,
             slotPlans);
 
-        var outcome = await host.ExecuteAsync<CallOutcome<int>[]>("f1", flow);
+        var outcomeTask = host.ExecuteAsync<CallOutcome<int>[]>("f1", flow).AsTask();
+        await Task.Yield();
+        time.Advance(TimeSpan.FromSeconds(5));
+        var outcome = await outcomeTask.WaitAsync(TimeSpan.FromSeconds(1));
 
         Assert.True(outcome.IsOk);
         Assert.Equal(OutcomeKind.Timeout, outcome.Value[0].Outcome.Kind);
@@ -498,6 +508,7 @@ public sealed class SlotGovernanceTests
     public async Task PipelineSlot_times_out_with_timeout_code_when_call_timeout_clamps_under_deadline()
     {
         var mod = new DelayModule();
+        var time = new ManualTimeProvider(new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero));
 
         var catalog = new ModuleCatalogBuilder()
             .AddSingleton<DelayModule, DelayArgs, int, int>(
@@ -512,7 +523,7 @@ public sealed class SlotGovernanceTests
                 flowId: "f1",
                 slotPlan: PipelineSlotPlan
                     .Create<int>(slotId: "pipe", maxConcurrency: 0)
-                    .Step("s1", moduleTypeId: "delay", args: new DelayArgs(DelayMs: 200), policy: new CallPolicy(timeoutMs: 30, gate: default, bulkhead: default, memo: default))
+                    .Step("s1", moduleTypeId: "delay", args: new DelayArgs(DelayMs: 60_000), policy: new CallPolicy(timeoutMs: 5_000, gate: default, bulkhead: default, memo: default))
                     .Build())
             .Build();
 
@@ -533,11 +544,14 @@ public sealed class SlotGovernanceTests
         var flow = new FlowContext(
             services: new EmptyServiceProvider(),
             cancellationToken: CancellationToken.None,
-            deadline: DateTimeOffset.UtcNow.AddSeconds(10),
-            timeProvider: TimeProvider.System,
+            deadline: time.GetUtcNow().AddSeconds(30),
+            timeProvider: time,
             slotPlans);
 
-        var outcome = await host.ExecuteAsync<int>("f1", flow);
+        var outcomeTask = host.ExecuteAsync<int>("f1", flow).AsTask();
+        await Task.Yield();
+        time.Advance(TimeSpan.FromSeconds(5));
+        var outcome = await outcomeTask.WaitAsync(TimeSpan.FromSeconds(1));
 
         Assert.Equal(OutcomeKind.Timeout, outcome.Kind);
         Assert.Equal("timeout", outcome.Code);
@@ -547,6 +561,7 @@ public sealed class SlotGovernanceTests
     public async Task PipelineSlot_times_out_with_deadline_timeout_code_when_deadline_clamps_under_call_timeout()
     {
         var mod = new DelayModule();
+        var time = new ManualTimeProvider(new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero));
 
         var catalog = new ModuleCatalogBuilder()
             .AddSingleton<DelayModule, DelayArgs, int, int>(
@@ -561,7 +576,7 @@ public sealed class SlotGovernanceTests
                 flowId: "f1",
                 slotPlan: PipelineSlotPlan
                     .Create<int>(slotId: "pipe", maxConcurrency: 0)
-                    .Step("s1", moduleTypeId: "delay", args: new DelayArgs(DelayMs: 1000), policy: new CallPolicy(timeoutMs: 1000, gate: default, bulkhead: default, memo: default))
+                    .Step("s1", moduleTypeId: "delay", args: new DelayArgs(DelayMs: 60_000), policy: new CallPolicy(timeoutMs: 10_000, gate: default, bulkhead: default, memo: default))
                     .Build())
             .Build();
 
@@ -582,11 +597,14 @@ public sealed class SlotGovernanceTests
         var flow = new FlowContext(
             services: new EmptyServiceProvider(),
             cancellationToken: CancellationToken.None,
-            deadline: DateTimeOffset.UtcNow.AddMilliseconds(250),
-            timeProvider: TimeProvider.System,
+            deadline: time.GetUtcNow().AddSeconds(5),
+            timeProvider: time,
             slotPlans);
 
-        var outcome = await host.ExecuteAsync<int>("f1", flow);
+        var outcomeTask = host.ExecuteAsync<int>("f1", flow).AsTask();
+        await Task.Yield();
+        time.Advance(TimeSpan.FromSeconds(5));
+        var outcome = await outcomeTask.WaitAsync(TimeSpan.FromSeconds(1));
 
         Assert.Equal(OutcomeKind.Timeout, outcome.Kind);
         Assert.Equal("deadline_timeout", outcome.Code);
