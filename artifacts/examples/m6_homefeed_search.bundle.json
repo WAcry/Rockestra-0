@@ -1,0 +1,59 @@
+{
+  "base": {
+    "format_version": 1,
+    "artifact_id": "m6_homefeed_search",
+    "flows": {
+      "homefeed": {
+        "default_timeout_ms": 250,
+        "slots": {
+          "cg": {
+            "max_concurrency": 1,
+            "calls": [
+              {
+                "call_id": "following",
+                "use": "hf_cg_following",
+                "enabled": true,
+                "args": { "delay_ms": 50, "base": 10, "count": 3 }
+              },
+              {
+                "call_id": "trending",
+                "use": "hf_cg_trending",
+                "enabled": true,
+                "args": { "delay_ms": 50, "base": 100, "count": 3 }
+              }
+            ]
+          },
+          "filters": {
+            "max_concurrency": 0,
+            "steps": [
+              { "step_id": "filter_even", "use": "hf_filter_even", "enabled": true, "args": {} },
+              { "step_id": "take_first", "use": "hf_take_first", "enabled": true, "args": { "count": 4 } }
+            ]
+          }
+        }
+      },
+      "search": {
+        "default_timeout_ms": 250,
+        "slots": {
+          "search_pipeline": {
+            "max_concurrency": 0,
+            "steps": [
+              { "step_id": "parse", "use": "search_parse", "enabled": true, "args": {} },
+              {
+                "step_id": "recall",
+                "use": "search_recall",
+                "enabled": true,
+                "args": { "seed": 7, "count": 5 },
+                "policies": {
+                  "memo": { "key": "search_recall", "singleflight": true }
+                }
+              },
+              { "step_id": "rank", "use": "search_rank", "enabled": true, "args": { "delay_ms": 10 } }
+            ]
+          }
+        }
+      }
+    }
+  },
+  "overlays": []
+}

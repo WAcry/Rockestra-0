@@ -4,7 +4,7 @@ namespace Rockestra.Cli.Tests;
 
 public sealed class ValidateCommandTests
 {
-    private static readonly object s_consoleLock = new();
+    private static readonly Lock s_consoleLock = new();
 
     [Fact]
     public void Validate_without_manifest_is_schema_only()

@@ -6,25 +6,28 @@ public readonly struct SlotBuilder
     private readonly string _slotId;
     private readonly FlowContext _flow;
     private readonly ModuleCatalog _modules;
+    private readonly FlowExecution _exec;
 
-    internal SlotBuilder(string flowId, string slotId, FlowContext flow, ModuleCatalog modules)
+    internal SlotBuilder(string flowId, string slotId, FlowContext flow, ModuleCatalog modules, FlowExecution exec)
     {
         ArgumentException.ThrowIfNullOrEmpty(flowId);
         ArgumentException.ThrowIfNullOrEmpty(slotId);
         ArgumentNullException.ThrowIfNull(flow);
         ArgumentNullException.ThrowIfNull(modules);
+        ArgumentNullException.ThrowIfNull(exec);
 
         _flowId = flowId;
         _slotId = slotId;
         _flow = flow;
         _modules = modules;
+        _exec = exec;
     }
 
     public ParallelSlotInvoker<TIn, TOut> Parallel<TIn, TOut>(SlotGuardrails? guardrails = null)
-        => new(_flowId, _slotId, guardrails, _flow, _modules);
+        => new(_flowId, _slotId, guardrails, _flow, _modules, _exec);
 
     public PipelineSlotInvoker<TStart, TEnd> Pipeline<TStart, TEnd>(SlotGuardrails? guardrails = null)
-        => new(_flowId, _slotId, guardrails, _flow, _modules);
+        => new(_flowId, _slotId, guardrails, _flow, _modules, _exec);
 
     public PipelineSlotInvoker<T, T> Pipeline<T>(SlotGuardrails? guardrails = null)
         => Pipeline<T, T>(guardrails);
@@ -37,19 +40,22 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
     private readonly SlotGuardrails? _guardrails;
     private readonly FlowContext _flow;
     private readonly ModuleCatalog _modules;
+    private readonly FlowExecution _exec;
 
     internal ParallelSlotInvoker(
         string flowId,
         string slotId,
         SlotGuardrails? guardrails,
         FlowContext flow,
-        ModuleCatalog modules)
+        ModuleCatalog modules,
+        FlowExecution exec)
     {
         _flowId = flowId;
         _slotId = slotId;
         _guardrails = guardrails;
         _flow = flow;
         _modules = modules;
+        _exec = exec;
 
         guardrails?.EnsureShape(SlotShape.Parallel<TIn, TOut>());
     }
@@ -72,6 +78,7 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
         ValueTask[]? pending = null;
         var pendingCount = 0;
         var time = _flow.TimeProvider;
+        var attrs = FlowAttributesProvider.Get(_flow);
 
         for (var i = 0; i < calls.Length; i++)
         {
@@ -86,8 +93,142 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                 continue;
             }
 
+            var policy = call.Policy;
+
+            if (policy.Gate.IsEnabled && !GateEvaluator.IsInGate(policy.Gate, attrs))
+            {
+                results[i] = new CallOutcome<TOut>(
+                    call.CallId,
+                    call.ModuleTypeId,
+                    latencyMs: 0,
+                    Outcome<TOut>.Skipped("gate_out"));
+                continue;
+            }
+
+            var remainingMs = GetRemainingBudgetMs(time, _flow.Deadline);
+            if (remainingMs <= 0)
+            {
+                results[i] = new CallOutcome<TOut>(
+                    call.CallId,
+                    call.ModuleTypeId,
+                    latencyMs: 0,
+                    Outcome<TOut>.Skipped("deadline_exceeded"));
+                continue;
+            }
+
+            if (policy.Memo.IsEnabled && policy.Memo.Singleflight)
+            {
+                var memoKey = policy.Memo.Key ?? string.Empty;
+
+                if (_exec.Memo.TryGetTask<TOut>(memoKey, out var memoTask))
+                {
+                    var memoStartTimestamp = time.GetTimestamp();
+                    var memoOutcomeTask = new ValueTask<Outcome<TOut>>(memoTask);
+
+                    if (memoOutcomeTask.IsCompletedSuccessfully)
+                    {
+                        results[i] = new CallOutcome<TOut>(
+                            call.CallId,
+                            call.ModuleTypeId,
+                            latencyMs: (int)time.GetElapsedTime(memoStartTimestamp).TotalMilliseconds,
+                            memoOutcomeTask.Result);
+                        continue;
+                    }
+
+                    pending ??= new ValueTask[calls.Length];
+                    pending[pendingCount++] = AwaitAndSetAsync(
+                        results,
+                        index: i,
+                        call.CallId,
+                        call.ModuleTypeId,
+                        memoStartTimestamp,
+                        memoOutcomeTask,
+                        time);
+                    continue;
+                }
+            }
+
+            TaskCompletionSource<Outcome<TOut>>? memoTcs = null;
+            if (policy.Memo.IsEnabled && policy.Memo.Singleflight)
+            {
+                var memoKey = policy.Memo.Key ?? string.Empty;
+                memoTcs = _exec.Memo.GetOrAddSingleflight<TOut>(memoKey, out var memoTask, out var isLeader);
+
+                if (!isLeader)
+                {
+                    var memoStartTimestamp = time.GetTimestamp();
+                    var memoOutcomeTask = new ValueTask<Outcome<TOut>>(memoTask);
+
+                    if (memoOutcomeTask.IsCompletedSuccessfully)
+                    {
+                        results[i] = new CallOutcome<TOut>(
+                            call.CallId,
+                            call.ModuleTypeId,
+                            latencyMs: (int)time.GetElapsedTime(memoStartTimestamp).TotalMilliseconds,
+                            memoOutcomeTask.Result);
+                        continue;
+                    }
+
+                    pending ??= new ValueTask[calls.Length];
+                    pending[pendingCount++] = AwaitAndSetAsync(
+                        results,
+                        index: i,
+                        call.CallId,
+                        call.ModuleTypeId,
+                        memoStartTimestamp,
+                        memoOutcomeTask,
+                        time);
+                    continue;
+                }
+            }
+
+            BulkheadLimiter? slotBulkhead = null;
+            BulkheadLimiter? limitBulkhead = null;
+            if (plan.MaxConcurrency > 0)
+            {
+                slotBulkhead = _exec.Bulkheads.GetOrAdd($"slot:{_slotId}", plan.MaxConcurrency);
+                if (!slotBulkhead.TryAcquire())
+                {
+                    var rejected = Outcome<TOut>.Rejected("bulkhead_rejected");
+                    memoTcs?.TrySetResult(rejected);
+
+                    results[i] = new CallOutcome<TOut>(
+                        call.CallId,
+                        call.ModuleTypeId,
+                        latencyMs: 0,
+                        rejected);
+                    continue;
+                }
+
+                var limitKey = policy.Bulkhead.LimitKey;
+                if (limitKey is not null)
+                {
+                    limitBulkhead = _exec.Bulkheads.GetOrAdd($"limit:{limitKey}", plan.MaxConcurrency);
+                    if (!limitBulkhead.TryAcquire())
+                    {
+                        slotBulkhead.Release();
+
+                        var rejected = Outcome<TOut>.Rejected("bulkhead_rejected");
+                        memoTcs?.TrySetResult(rejected);
+
+                        results[i] = new CallOutcome<TOut>(
+                            call.CallId,
+                            call.ModuleTypeId,
+                            latencyMs: 0,
+                            rejected);
+                        continue;
+                    }
+                }
+            }
+
             var startTimestamp = time.GetTimestamp();
-            var outcomeTask = call.ExecuteAsync(input, _flow, _modules);
+
+            var (effectiveTimeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(policy.TimeoutMs, remainingMs);
+            var outcomeTask = ExecuteWithTimeoutAsync(call, input, _flow, _modules, effectiveTimeoutMs, timeoutCode, slotBulkhead, limitBulkhead);
+            if (memoTcs is not null)
+            {
+                outcomeTask = SetMemoAsync(outcomeTask, memoTcs);
+            }
             if (outcomeTask.IsCompletedSuccessfully)
             {
                 var outcome = outcomeTask.Result;
@@ -146,6 +287,99 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
 
             return results;
         }
+
+        static int GetRemainingBudgetMs(TimeProvider time, DateTimeOffset deadline)
+        {
+            var remaining = deadline - time.GetUtcNow();
+            var ms = (long)remaining.TotalMilliseconds;
+            if (ms >= int.MaxValue)
+            {
+                return int.MaxValue;
+            }
+
+            return (int)ms;
+        }
+
+        static (int TimeoutMs, string TimeoutCode) ComputeEffectiveTimeoutMs(int desiredTimeoutMs, int remainingMs)
+        {
+            if (desiredTimeoutMs <= 0 || desiredTimeoutMs > remainingMs)
+            {
+                return (remainingMs, "deadline_timeout");
+            }
+
+            return (desiredTimeoutMs, "timeout");
+        }
+
+        static ValueTask<Outcome<TOut>> ExecuteWithTimeoutAsync(
+            IParallelSlotCall<TIn, TOut> call,
+            TIn input,
+            FlowContext flow,
+            ModuleCatalog modules,
+            int timeoutMs,
+            string timeoutCode,
+            BulkheadLimiter? slotBulkhead,
+            BulkheadLimiter? limitBulkhead)
+        {
+            try
+            {
+                var task = call.ExecuteAsync(input, flow, modules);
+                if (task.IsCompletedSuccessfully)
+                {
+                    limitBulkhead?.Release();
+                    slotBulkhead?.Release();
+                    return new ValueTask<Outcome<TOut>>(task.Result);
+                }
+
+                return AwaitWithTimeoutAsync(task, timeoutMs, timeoutCode, slotBulkhead, limitBulkhead);
+            }
+            catch (Exception)
+            {
+                limitBulkhead?.Release();
+                slotBulkhead?.Release();
+                return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Fail(ErrorCodes.UnhandledException));
+            }
+
+            static async ValueTask<Outcome<TOut>> AwaitWithTimeoutAsync(
+                ValueTask<Outcome<TOut>> task,
+                int timeoutMs,
+                string timeoutCode,
+                BulkheadLimiter? slotBulkhead,
+                BulkheadLimiter? limitBulkhead)
+            {
+                try
+                {
+                    var moduleTask = task.AsTask();
+                    var completed = await Task.WhenAny(moduleTask, Task.Delay(timeoutMs)).ConfigureAwait(false);
+                    if (completed == moduleTask)
+                    {
+                        return await moduleTask.ConfigureAwait(false);
+                    }
+
+                    _ = moduleTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
+                    return Outcome<TOut>.Timeout(timeoutCode);
+                }
+                catch (OperationCanceledException)
+                {
+                    return Outcome<TOut>.Canceled();
+                }
+                catch (Exception)
+                {
+                    return Outcome<TOut>.Fail(ErrorCodes.UnhandledException);
+                }
+                finally
+                {
+                    limitBulkhead?.Release();
+                    slotBulkhead?.Release();
+                }
+            }
+        }
+
+        static async ValueTask<Outcome<TOut>> SetMemoAsync(ValueTask<Outcome<TOut>> task, TaskCompletionSource<Outcome<TOut>> memoTcs)
+        {
+            var outcome = await task.ConfigureAwait(false);
+            memoTcs.TrySetResult(outcome);
+            return outcome;
+        }
     }
 }
 
@@ -156,19 +390,22 @@ public readonly struct PipelineSlotInvoker<TStart, TEnd>
     private readonly SlotGuardrails? _guardrails;
     private readonly FlowContext _flow;
     private readonly ModuleCatalog _modules;
+    private readonly FlowExecution _exec;
 
     internal PipelineSlotInvoker(
         string flowId,
         string slotId,
         SlotGuardrails? guardrails,
         FlowContext flow,
-        ModuleCatalog modules)
+        ModuleCatalog modules,
+        FlowExecution exec)
     {
         _flowId = flowId;
         _slotId = slotId;
         _guardrails = guardrails;
         _flow = flow;
         _modules = modules;
+        _exec = exec;
 
         guardrails?.EnsureShape(SlotShape.Pipeline<TStart, TEnd>());
     }
@@ -181,6 +418,6 @@ public readonly struct PipelineSlotInvoker<TStart, TEnd>
 
         _guardrails?.EnsureMaxCallsHard(plan.StepCount);
 
-        return plan.ExecuteAsync(input, _flow, _modules);
+        return plan.ExecuteAsync(input, _flow, _modules, _exec);
     }
 }

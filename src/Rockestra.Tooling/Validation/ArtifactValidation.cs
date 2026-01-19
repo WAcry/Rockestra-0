@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Rockestra.Core;
 
 namespace Rockestra.Tooling;
@@ -38,11 +39,16 @@ public static class ArtifactValidator
     private const string CodeUnknownModuleTypeId = "RK2003";
     private const string CodeIdNotSnakeCase = "RK3001";
     private const string CodeSlotShapeMismatch = "RK2101";
+    private const string CodeGuardrailsMaxCallsHard = "RK2201";
+    private const string CodeGuardrailsMaxConcurrencyHard = "RK2202";
+    private const string CodeGuardrailsMaxTimeoutMsHard = "RK2203";
+    private const string CodeGuardrailsModuleNotAllowed = "RK2204";
 
     public static ArtifactValidationResult Validate(
         ArtifactBundle bundle,
         FlowRegistry registry,
-        ModuleCatalog catalog)
+        ModuleCatalog catalog,
+        ISlotGuardrailsProvider? guardrailsProvider = null)
     {
         ArgumentNullException.ThrowIfNull(bundle);
         ArgumentNullException.ThrowIfNull(registry);
@@ -50,7 +56,7 @@ public static class ArtifactValidator
 
         var diagnostics = new List<ArtifactDiagnostic>();
 
-        ValidateBundle(bundle, registry, catalog, diagnostics);
+        ValidateBundle(bundle, registry, catalog, guardrailsProvider, diagnostics);
 
         return new ArtifactValidationResult(diagnostics);
     }
@@ -59,6 +65,7 @@ public static class ArtifactValidator
         ArtifactBundle bundle,
         FlowRegistry registry,
         ModuleCatalog catalog,
+        ISlotGuardrailsProvider? guardrailsProvider,
         List<ArtifactDiagnostic> diagnostics)
     {
         ValidateUnknownFields(bundle, diagnostics);
@@ -80,12 +87,12 @@ public static class ArtifactValidator
         }
         else
         {
-            ValidateFlows(baseArtifact.Flows, registry, catalog, diagnostics);
+            ValidateFlows(baseArtifact.Flows, registry, catalog, guardrailsProvider, diagnostics);
         }
 
         if (bundle.Overlays is not null)
         {
-            ValidateOverlays(bundle, registry, catalog, diagnostics);
+            ValidateOverlays(bundle, registry, catalog, guardrailsProvider, diagnostics);
         }
     }
 
@@ -111,6 +118,7 @@ public static class ArtifactValidator
         IReadOnlyDictionary<string, ArtifactFlow> flows,
         FlowRegistry registry,
         ModuleCatalog catalog,
+        ISlotGuardrailsProvider? guardrailsProvider,
         List<ArtifactDiagnostic> diagnostics)
     {
         foreach (var flowId in flows.Keys.OrderBy(static x => x, StringComparer.Ordinal))
@@ -153,7 +161,7 @@ public static class ArtifactValidator
                         $"Unknown slot_id '{slotId}' for flow_id '{flowId}'."));
                 }
 
-                ValidateBaseSlot(flowId, slotId, flow.Slots[slotId], catalog, diagnostics);
+                ValidateBaseSlot(flowId, slotId, flow.Slots[slotId], catalog, guardrailsProvider, diagnostics);
             }
         }
     }
@@ -163,9 +171,23 @@ public static class ArtifactValidator
         string slotId,
         ArtifactSlot slot,
         ModuleCatalog catalog,
+        ISlotGuardrailsProvider? guardrailsProvider,
         List<ArtifactDiagnostic> diagnostics)
     {
         var path = $"$.base.flows.{flowId}.slots.{slotId}";
+
+        var guardrails = guardrailsProvider?.Get(flowId, slotId);
+        guardrails?.Validate();
+
+        if (guardrails?.SafetyBudgets?.MaxConcurrencyHard is int maxConcurrencyHard &&
+            slot.MaxConcurrency is int slotMaxConcurrency &&
+            slotMaxConcurrency > maxConcurrencyHard)
+        {
+            diagnostics.Add(Error(
+                CodeGuardrailsMaxConcurrencyHard,
+                $"{path}.max_concurrency",
+                $"Slot violates guardrails hard cap. max_concurrency={slotMaxConcurrency}, max_concurrency_hard={maxConcurrencyHard}."));
+        }
 
         var hasCalls = slot.Calls is not null;
         var hasSteps = slot.Steps is not null;
@@ -190,17 +212,33 @@ public static class ArtifactValidator
 
         if (slot.Calls is not null)
         {
+            if (guardrails?.SafetyBudgets?.MaxCallsHard is int maxCallsHard && slot.Calls.Count > maxCallsHard)
+            {
+                diagnostics.Add(Error(
+                    CodeGuardrailsMaxCallsHard,
+                    $"{path}.calls",
+                    $"Slot violates guardrails hard cap. calls={slot.Calls.Count}, max_calls_hard={maxCallsHard}."));
+            }
+
             for (var i = 0; i < slot.Calls.Count; i++)
             {
-                ValidateCall($"{path}.calls[{i}]", slot.Calls[i], catalog, diagnostics);
+                ValidateCall($"{path}.calls[{i}]", slot.Calls[i], catalog, guardrails, diagnostics);
             }
         }
 
         if (slot.Steps is not null)
         {
+            if (guardrails?.SafetyBudgets?.MaxCallsHard is int maxCallsHard && slot.Steps.Count > maxCallsHard)
+            {
+                diagnostics.Add(Error(
+                    CodeGuardrailsMaxCallsHard,
+                    $"{path}.steps",
+                    $"Slot violates guardrails hard cap. calls={slot.Steps.Count}, max_calls_hard={maxCallsHard}."));
+            }
+
             for (var i = 0; i < slot.Steps.Count; i++)
             {
-                ValidateStep($"{path}.steps[{i}]", slot.Steps[i], catalog, diagnostics);
+                ValidateStep($"{path}.steps[{i}]", slot.Steps[i], catalog, guardrails, diagnostics);
             }
         }
     }
@@ -209,6 +247,7 @@ public static class ArtifactValidator
         string path,
         ArtifactCall call,
         ModuleCatalog catalog,
+        SlotGuardrails? guardrails,
         List<ArtifactDiagnostic> diagnostics)
     {
         ValidateId(diagnostics, $"{path}.call_id", call.CallId);
@@ -225,12 +264,18 @@ public static class ArtifactValidator
                 $"{path}.use",
                 $"Unknown module_type_id '{call.Use}'."));
         }
+
+        if (guardrails is not null && !string.IsNullOrEmpty(call.Use))
+        {
+            ValidateModuleSelectionAndTimeout(path, call.Use, call.Policies, catalog, guardrails, diagnostics);
+        }
     }
 
     private static void ValidateStep(
         string path,
         ArtifactStep step,
         ModuleCatalog catalog,
+        SlotGuardrails? guardrails,
         List<ArtifactDiagnostic> diagnostics)
     {
         ValidateId(diagnostics, $"{path}.step_id", step.StepId);
@@ -247,12 +292,18 @@ public static class ArtifactValidator
                 $"{path}.use",
                 $"Unknown module_type_id '{step.Use}'."));
         }
+
+        if (guardrails is not null && !string.IsNullOrEmpty(step.Use))
+        {
+            ValidateModuleSelectionAndTimeout(path, step.Use, step.Policies, catalog, guardrails, diagnostics);
+        }
     }
 
     private static void ValidateOverlays(
         ArtifactBundle bundle,
         FlowRegistry registry,
         ModuleCatalog catalog,
+        ISlotGuardrailsProvider? guardrailsProvider,
         List<ArtifactDiagnostic> diagnostics)
     {
         var overlays = bundle.Overlays!;
@@ -337,6 +388,7 @@ public static class ArtifactValidator
                         flow.Slots[slotId],
                         baseSlot,
                         catalog,
+                        guardrailsProvider?.Get(flowId, slotId),
                         diagnostics);
                 }
             }
@@ -348,8 +400,21 @@ public static class ArtifactValidator
         ArtifactOverlaySlot slot,
         ArtifactSlot? baseSlot,
         ModuleCatalog catalog,
+        SlotGuardrails? guardrails,
         List<ArtifactDiagnostic> diagnostics)
     {
+        guardrails?.Validate();
+
+        if (guardrails?.SafetyBudgets?.MaxConcurrencyHard is int maxConcurrencyHard &&
+            slot.MaxConcurrency is int slotMaxConcurrency &&
+            slotMaxConcurrency > maxConcurrencyHard)
+        {
+            diagnostics.Add(Error(
+                CodeGuardrailsMaxConcurrencyHard,
+                $"{path}.max_concurrency",
+                $"Slot violates guardrails hard cap. max_concurrency={slotMaxConcurrency}, max_concurrency_hard={maxConcurrencyHard}."));
+        }
+
         var hasCallOverrides = slot.CallOverrides is not null;
         var hasStepOverrides = slot.StepOverrides is not null;
 
@@ -389,6 +454,11 @@ public static class ArtifactValidator
                         $"{path}.call_overrides.{callId}.use",
                         $"Unknown module_type_id '{callOverride.Use}'."));
                 }
+
+                if (guardrails is not null && !string.IsNullOrEmpty(callOverride.Use))
+                {
+                    ValidateModuleSelectionAndTimeout($"{path}.call_overrides.{callId}", callOverride.Use, callOverride.Policies, catalog, guardrails, diagnostics);
+                }
             }
         }
 
@@ -406,8 +476,87 @@ public static class ArtifactValidator
                         $"{path}.step_overrides.{stepId}.use",
                         $"Unknown module_type_id '{stepOverride.Use}'."));
                 }
+
+                if (guardrails is not null && !string.IsNullOrEmpty(stepOverride.Use))
+                {
+                    ValidateModuleSelectionAndTimeout($"{path}.step_overrides.{stepId}", stepOverride.Use, stepOverride.Policies, catalog, guardrails, diagnostics);
+                }
             }
         }
+    }
+
+    private static void ValidateModuleSelectionAndTimeout(
+        string path,
+        string moduleTypeId,
+        JsonElement? policies,
+        ModuleCatalog catalog,
+        SlotGuardrails guardrails,
+        List<ArtifactDiagnostic> diagnostics)
+    {
+        var constraints = guardrails.SelectionConstraints;
+        if (constraints is not null && catalog.TryGetMetadata(moduleTypeId, out var metadata))
+        {
+            var allowedKinds = constraints.AllowedKinds;
+            if (allowedKinds is not null && allowedKinds.Length != 0 && !Contains(allowedKinds, metadata.Kind))
+            {
+                diagnostics.Add(Error(
+                    CodeGuardrailsModuleNotAllowed,
+                    $"{path}.use",
+                    $"Module kind '{metadata.Kind}' is not allowed by guardrails. module_type_id='{moduleTypeId}'."));
+            }
+
+            var allowedModuleTypes = constraints.AllowedModuleTypes;
+            if (allowedModuleTypes is not null && allowedModuleTypes.Length != 0 && !Contains(allowedModuleTypes, moduleTypeId))
+            {
+                diagnostics.Add(Error(
+                    CodeGuardrailsModuleNotAllowed,
+                    $"{path}.use",
+                    $"Module type id '{moduleTypeId}' is not allowed by guardrails."));
+            }
+        }
+
+        var maxTimeoutMsHard = guardrails.SafetyBudgets?.MaxTimeoutMsHard;
+        if (maxTimeoutMsHard is null || policies is null)
+        {
+            return;
+        }
+
+        var json = policies.Value;
+        if (json.ValueKind != JsonValueKind.Object)
+        {
+            return;
+        }
+
+        if (!json.TryGetProperty("timeout_ms", out var timeoutElement))
+        {
+            return;
+        }
+
+        if (timeoutElement.ValueKind != JsonValueKind.Number || !timeoutElement.TryGetInt32(out var timeoutMs))
+        {
+            return;
+        }
+
+        if (timeoutMs > maxTimeoutMsHard.Value)
+        {
+            diagnostics.Add(Error(
+                CodeGuardrailsMaxTimeoutMsHard,
+                $"{path}.policies.timeout_ms",
+                $"Call violates guardrails hard cap. timeout_ms={timeoutMs}, max_timeout_ms_hard={maxTimeoutMsHard.Value}."));
+        }
+    }
+
+    private static bool Contains(string[] values, string value)
+    {
+        for (var i = 0; i < values.Length; i++)
+        {
+            if (string.Equals(values[i], value, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static void ValidateRequiredString(

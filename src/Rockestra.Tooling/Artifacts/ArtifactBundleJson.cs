@@ -144,6 +144,11 @@ public static class ArtifactBundleJson
     {
         writer.WriteStartObject();
 
+        if (flow.DefaultTimeoutMs is not null)
+        {
+            writer.WriteNumber("default_timeout_ms", flow.DefaultTimeoutMs.Value);
+        }
+
         if (flow.Slots is not null)
         {
             writer.WritePropertyName("slots");
@@ -574,7 +579,7 @@ public static class ArtifactBundleJson
         var flows = new Dictionary<string, ArtifactFlow>(StringComparer.Ordinal);
         foreach (var prop in element.EnumerateObject())
         {
-            flows[prop.Name] = ParseFlow(prop.Value, $"{path}.{prop.Name}", unknownFields) ?? new ArtifactFlow(null);
+            flows[prop.Name] = ParseFlow(prop.Value, $"{path}.{prop.Name}", unknownFields) ?? new ArtifactFlow(null, null);
         }
 
         return flows;
@@ -594,7 +599,7 @@ public static class ArtifactBundleJson
 
         foreach (var prop in element.EnumerateObject())
         {
-            if (prop.Name is "slots")
+            if (prop.Name is "default_timeout_ms" or "slots")
             {
                 continue;
             }
@@ -602,11 +607,13 @@ public static class ArtifactBundleJson
             unknownFields.Add(new ArtifactUnknownField($"{path}.{prop.Name}", prop.Name));
         }
 
+        var defaultTimeoutMs = TryGetInt32(element, "default_timeout_ms");
+
         var slots = element.TryGetProperty("slots", out var slotsElement)
             ? ParseSlots(slotsElement, $"{path}.slots", unknownFields)
             : null;
 
-        return new ArtifactFlow(slots);
+        return new ArtifactFlow(defaultTimeoutMs, slots);
     }
 
     private static IReadOnlyDictionary<string, ArtifactSlot>? ParseSlots(JsonElement element, string path, List<ArtifactUnknownField> unknownFields)

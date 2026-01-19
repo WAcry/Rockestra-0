@@ -5,16 +5,19 @@ public readonly struct BlueprintContext
     private readonly string _flowId;
     private readonly FlowContext _flow;
     private readonly ModuleCatalog _modules;
+    private readonly FlowExecution _exec;
 
-    internal BlueprintContext(string flowId, FlowContext flow, ModuleCatalog modules)
+    internal BlueprintContext(string flowId, FlowContext flow, ModuleCatalog modules, FlowExecution exec)
     {
         ArgumentException.ThrowIfNullOrEmpty(flowId);
         ArgumentNullException.ThrowIfNull(flow);
         ArgumentNullException.ThrowIfNull(modules);
+        ArgumentNullException.ThrowIfNull(exec);
 
         _flowId = flowId;
         _flow = flow;
         _modules = modules;
+        _exec = exec;
     }
 
     public string FlowId => _flowId;
@@ -33,7 +36,7 @@ public readonly struct BlueprintContext
     public SlotBuilder Slot(string slotId)
     {
         ArgumentException.ThrowIfNullOrEmpty(slotId);
-        return new SlotBuilder(_flowId, slotId, _flow, _modules);
+        return new SlotBuilder(_flowId, slotId, _flow, _modules, _exec);
     }
 }
 

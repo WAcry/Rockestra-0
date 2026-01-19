@@ -17,6 +17,7 @@ public sealed record ArtifactBase(
     IReadOnlyDictionary<string, ArtifactFlow>? Flows);
 
 public sealed record ArtifactFlow(
+    int? DefaultTimeoutMs,
     IReadOnlyDictionary<string, ArtifactSlot>? Slots);
 
 public sealed record ArtifactSlot(

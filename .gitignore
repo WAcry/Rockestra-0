@@ -28,7 +28,9 @@ bld/
 ## .NET Core & Nuget
 project.lock.json
 project.fragment.lock.json
-/artifacts/
+/artifacts/*
+!/artifacts/examples/
+!/artifacts/examples/**
 packages/
 *.nuget.props
 *.nuget.targets

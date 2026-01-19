@@ -23,7 +23,8 @@ public sealed class FlowHost
 
         try
         {
-            var ctx = new BlueprintContext(flowId, flowContext, _modules);
+            var exec = new FlowExecution();
+            var ctx = new BlueprintContext(flowId, flowContext, _modules, exec);
             var outcomeTask = flow(ctx);
 
             if (!outcomeTask.IsCompletedSuccessfully)

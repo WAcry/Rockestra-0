@@ -2,18 +2,28 @@ namespace Rockestra.Core;
 
 public static class PipelineSlotPlan
 {
-    public static Builder<TStart, TStart> Create<TStart>(string slotId)
-        => new(slotId, stepCount: 0, executor: static (input, _, _) => new ValueTask<Outcome<TStart>>(Outcome<TStart>.Ok(input)));
+    public static Builder<TStart, TStart> Create<TStart>(string slotId, int maxConcurrency = 0)
+        => new(
+            slotId,
+            maxConcurrency,
+            stepCount: 0,
+            executor: static (input, _, _, _) => new ValueTask<Outcome<TStart>>(Outcome<TStart>.Ok(input)));
 
     public readonly struct Builder<TStart, TCurrent>
     {
         private readonly string _slotId;
+        private readonly int _maxConcurrency;
         private readonly int _stepCount;
         private readonly PipelineExecutor<TStart, TCurrent> _executor;
 
-        internal Builder(string slotId, int stepCount, PipelineExecutor<TStart, TCurrent> executor)
+        internal Builder(string slotId, int maxConcurrency, int stepCount, PipelineExecutor<TStart, TCurrent> executor)
         {
             ArgumentException.ThrowIfNullOrEmpty(slotId);
+
+            if (maxConcurrency < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(maxConcurrency), maxConcurrency, "MaxConcurrency must be >= 0 (0 means unset).");
+            }
 
             if (stepCount < 0)
             {
@@ -23,11 +33,12 @@ public static class PipelineSlotPlan
             ArgumentNullException.ThrowIfNull(executor);
 
             _slotId = slotId;
+            _maxConcurrency = maxConcurrency;
             _stepCount = stepCount;
             _executor = executor;
         }
 
-        public Builder<TStart, TNext> Step<TArgs, TNext>(string stepId, string moduleTypeId, TArgs args)
+        public Builder<TStart, TNext> Step<TArgs, TNext>(string stepId, string moduleTypeId, TArgs args, CallPolicy policy = default)
             where TArgs : notnull
         {
             ArgumentException.ThrowIfNullOrEmpty(stepId);
@@ -35,25 +46,32 @@ public static class PipelineSlotPlan
             ArgumentNullException.ThrowIfNull(args);
 
             var prev = _executor;
+            var slotId = _slotId;
+            var slotMaxConcurrency = _maxConcurrency;
 
             return new Builder<TStart, TNext>(
-                _slotId,
+                slotId,
+                slotMaxConcurrency,
                 _stepCount + 1,
-                (input, flow, modules) => ExecuteRequiredAsync<TStart, TCurrent, TArgs, TNext>(
+                (input, flow, modules, exec) => ExecuteRequiredAsync<TStart, TCurrent, TArgs, TNext>(
                     prev,
+                    slotId,
+                    slotMaxConcurrency,
                     stepId,
                     moduleTypeId,
                     args,
+                    policy,
                     input,
                     flow,
-                    modules));
+                    modules,
+                    exec));
         }
 
-        public Builder<TStart, TCurrent> Step<TArgs>(string stepId, string moduleTypeId, TArgs args)
+        public Builder<TStart, TCurrent> Step<TArgs>(string stepId, string moduleTypeId, TArgs args, CallPolicy policy = default)
             where TArgs : notnull
-            => Step<TArgs, TCurrent>(stepId, moduleTypeId, args);
+            => Step<TArgs, TCurrent>(stepId, moduleTypeId, args, policy);
 
-        public Builder<TStart, TCurrent> OptionalStep<TArgs>(string stepId, string moduleTypeId, TArgs args, bool enabled = true)
+        public Builder<TStart, TCurrent> OptionalStep<TArgs>(string stepId, string moduleTypeId, TArgs args, bool enabled = true, CallPolicy policy = default)
             where TArgs : notnull
         {
             ArgumentException.ThrowIfNullOrEmpty(stepId);
@@ -61,28 +79,47 @@ public static class PipelineSlotPlan
             ArgumentNullException.ThrowIfNull(args);
 
             var prev = _executor;
+            var slotId = _slotId;
+            var slotMaxConcurrency = _maxConcurrency;
 
             return new Builder<TStart, TCurrent>(
-                _slotId,
+                slotId,
+                slotMaxConcurrency,
                 _stepCount + 1,
-                (input, flow, modules) => ExecuteOptionalAsync(prev, stepId, moduleTypeId, args, enabled, input, flow, modules));
+                (input, flow, modules, exec) => ExecuteOptionalAsync(
+                    prev,
+                    slotId,
+                    slotMaxConcurrency,
+                    stepId,
+                    moduleTypeId,
+                    args,
+                    enabled,
+                    policy,
+                    input,
+                    flow,
+                    modules,
+                    exec));
         }
 
         public PipelineSlotPlan<TStart, TCurrent> Build()
-            => new(_slotId, _stepCount, _executor);
+            => new(_slotId, _stepCount, _executor, _maxConcurrency);
     }
 
     private static ValueTask<Outcome<TNext>> ExecuteRequiredAsync<TStart, TCurrent, TArgs, TNext>(
         PipelineExecutor<TStart, TCurrent> prev,
+        string slotId,
+        int slotMaxConcurrency,
         string stepId,
         string moduleTypeId,
         TArgs args,
+        CallPolicy policy,
         TStart input,
         FlowContext flow,
-        ModuleCatalog modules)
+        ModuleCatalog modules,
+        FlowExecution exec)
         where TArgs : notnull
     {
-        var prevTask = prev(input, flow, modules);
+        var prevTask = prev(input, flow, modules, exec);
 
         if (prevTask.IsCompletedSuccessfully)
         {
@@ -92,18 +129,32 @@ public static class PipelineSlotPlan
                 return new ValueTask<Outcome<TNext>>(OutcomeMapper.Propagate<TCurrent, TNext>(prevOutcome));
             }
 
-            return ExecuteStepAsync<TArgs, TCurrent, TNext>(stepId, moduleTypeId, args, prevOutcome.Value, flow, modules);
+            return ExecuteStepAsync<TArgs, TCurrent, TNext>(
+                slotId,
+                slotMaxConcurrency,
+                stepId,
+                moduleTypeId,
+                args,
+                policy,
+                prevOutcome.Value,
+                flow,
+                modules,
+                exec);
         }
 
-        return AwaitPrevAndExecuteAsync(prevTask, stepId, moduleTypeId, args, flow, modules);
+        return AwaitPrevAndExecuteAsync(prevTask, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, flow, modules, exec);
 
         static async ValueTask<Outcome<TNext>> AwaitPrevAndExecuteAsync(
             ValueTask<Outcome<TCurrent>> prevTask,
+            string slotId,
+            int slotMaxConcurrency,
             string stepId,
             string moduleTypeId,
             TArgs args,
+            CallPolicy policy,
             FlowContext flow,
-            ModuleCatalog modules)
+            ModuleCatalog modules,
+            FlowExecution exec)
         {
             var prevOutcome = await prevTask.ConfigureAwait(false);
             if (!prevOutcome.IsOk)
@@ -111,23 +162,37 @@ public static class PipelineSlotPlan
                 return OutcomeMapper.Propagate<TCurrent, TNext>(prevOutcome);
             }
 
-            return await ExecuteStepAsync<TArgs, TCurrent, TNext>(stepId, moduleTypeId, args, prevOutcome.Value, flow, modules)
+            return await ExecuteStepAsync<TArgs, TCurrent, TNext>(
+                    slotId,
+                    slotMaxConcurrency,
+                    stepId,
+                    moduleTypeId,
+                    args,
+                    policy,
+                    prevOutcome.Value,
+                    flow,
+                    modules,
+                    exec)
                 .ConfigureAwait(false);
         }
     }
 
     private static ValueTask<Outcome<TCurrent>> ExecuteOptionalAsync<TStart, TCurrent, TArgs>(
         PipelineExecutor<TStart, TCurrent> prev,
+        string slotId,
+        int slotMaxConcurrency,
         string stepId,
         string moduleTypeId,
         TArgs args,
         bool enabled,
+        CallPolicy policy,
         TStart input,
         FlowContext flow,
-        ModuleCatalog modules)
+        ModuleCatalog modules,
+        FlowExecution exec)
         where TArgs : notnull
     {
-        var prevTask = prev(input, flow, modules);
+        var prevTask = prev(input, flow, modules, exec);
 
         if (prevTask.IsCompletedSuccessfully)
         {
@@ -137,19 +202,33 @@ public static class PipelineSlotPlan
                 return new ValueTask<Outcome<TCurrent>>(prevOutcome);
             }
 
-            return ExecuteStepAsync<TArgs, TCurrent, TCurrent>(stepId, moduleTypeId, args, prevOutcome.Value, flow, modules);
+            return ExecuteStepAsync<TArgs, TCurrent, TCurrent>(
+                slotId,
+                slotMaxConcurrency,
+                stepId,
+                moduleTypeId,
+                args,
+                policy,
+                prevOutcome.Value,
+                flow,
+                modules,
+                exec);
         }
 
-        return AwaitPrevAndExecuteAsync(prevTask, enabled, stepId, moduleTypeId, args, flow, modules);
+        return AwaitPrevAndExecuteAsync(prevTask, enabled, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, flow, modules, exec);
 
         static async ValueTask<Outcome<TCurrent>> AwaitPrevAndExecuteAsync(
             ValueTask<Outcome<TCurrent>> prevTask,
             bool enabled,
+            string slotId,
+            int slotMaxConcurrency,
             string stepId,
             string moduleTypeId,
             TArgs args,
+            CallPolicy policy,
             FlowContext flow,
-            ModuleCatalog modules)
+            ModuleCatalog modules,
+            FlowExecution exec)
         {
             var prevOutcome = await prevTask.ConfigureAwait(false);
             if (!prevOutcome.IsOk || !enabled)
@@ -157,38 +236,218 @@ public static class PipelineSlotPlan
                 return prevOutcome;
             }
 
-            return await ExecuteStepAsync<TArgs, TCurrent, TCurrent>(stepId, moduleTypeId, args, prevOutcome.Value, flow, modules)
+            return await ExecuteStepAsync<TArgs, TCurrent, TCurrent>(
+                    slotId,
+                    slotMaxConcurrency,
+                    stepId,
+                    moduleTypeId,
+                    args,
+                    policy,
+                    prevOutcome.Value,
+                    flow,
+                    modules,
+                    exec)
                 .ConfigureAwait(false);
         }
     }
 
     private static ValueTask<Outcome<TOut>> ExecuteStepAsync<TArgs, TIn, TOut>(
+        string slotId,
+        int slotMaxConcurrency,
         string stepId,
         string moduleTypeId,
         TArgs args,
+        CallPolicy policy,
         TIn input,
         FlowContext flow,
-        ModuleCatalog modules)
+        ModuleCatalog modules,
+        FlowExecution exec)
         where TArgs : notnull
     {
-        var entry = modules.Get<TArgs, TIn, TOut>(moduleTypeId);
+        if (policy.Gate.IsEnabled && !GateEvaluator.IsInGate(policy.Gate, FlowAttributesProvider.Get(flow)))
+        {
+            return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Skipped("gate_out"));
+        }
 
-        var ctx = new ModuleContext<TArgs, TIn>(
-            callId: stepId,
-            moduleTypeId,
-            args,
-            input,
-            flow);
+        var remainingMs = GetRemainingBudgetMs(flow.TimeProvider, flow.Deadline);
+        if (remainingMs <= 0)
+        {
+            return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Skipped("deadline_exceeded"));
+        }
 
-        return entry.ExecuteAsync(ctx);
+        if (policy.Memo.IsEnabled && policy.Memo.Singleflight)
+        {
+            var memoKey = policy.Memo.Key ?? string.Empty;
+
+            if (exec.Memo.TryGetTask<TOut>(memoKey, out var memoTask))
+            {
+                return new ValueTask<Outcome<TOut>>(memoTask);
+            }
+
+            var memoTcs = exec.Memo.GetOrAddSingleflight<TOut>(memoKey, out memoTask, out var isLeader);
+            if (!isLeader)
+            {
+                return new ValueTask<Outcome<TOut>>(memoTask);
+            }
+
+            return ExecuteAndSetMemoAsync(memoTcs!, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, input, flow, modules, exec, remainingMs);
+        }
+
+        return ExecuteCoreAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, input, flow, modules, exec, remainingMs);
+    }
+
+    private static async ValueTask<Outcome<TOut>> ExecuteAndSetMemoAsync<TArgs, TIn, TOut>(
+        TaskCompletionSource<Outcome<TOut>> memoTcs,
+        string slotId,
+        int slotMaxConcurrency,
+        string stepId,
+        string moduleTypeId,
+        TArgs args,
+        CallPolicy policy,
+        TIn input,
+        FlowContext flow,
+        ModuleCatalog modules,
+        FlowExecution exec,
+        int remainingMs)
+        where TArgs : notnull
+    {
+        var outcome = await ExecuteCoreAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, input, flow, modules, exec, remainingMs)
+            .ConfigureAwait(false);
+        memoTcs.TrySetResult(outcome);
+        return outcome;
+    }
+
+    private static ValueTask<Outcome<TOut>> ExecuteCoreAsync<TArgs, TIn, TOut>(
+        string slotId,
+        int slotMaxConcurrency,
+        string stepId,
+        string moduleTypeId,
+        TArgs args,
+        CallPolicy policy,
+        TIn input,
+        FlowContext flow,
+        ModuleCatalog modules,
+        FlowExecution exec,
+        int remainingMs)
+        where TArgs : notnull
+    {
+        BulkheadLimiter? slotBulkhead = null;
+        BulkheadLimiter? limitBulkhead = null;
+
+        if (slotMaxConcurrency > 0)
+        {
+            slotBulkhead = exec.Bulkheads.GetOrAdd($"slot:{slotId}", slotMaxConcurrency);
+            if (!slotBulkhead.TryAcquire())
+            {
+                return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Rejected("bulkhead_rejected"));
+            }
+
+            var limitKey = policy.Bulkhead.LimitKey;
+            if (limitKey is not null)
+            {
+                limitBulkhead = exec.Bulkheads.GetOrAdd($"limit:{limitKey}", slotMaxConcurrency);
+                if (!limitBulkhead.TryAcquire())
+                {
+                    slotBulkhead.Release();
+                    return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Rejected("bulkhead_rejected"));
+                }
+            }
+        }
+
+        var (effectiveTimeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(policy.TimeoutMs, remainingMs);
+
+        try
+        {
+            var entry = modules.Get<TArgs, TIn, TOut>(moduleTypeId);
+
+            var ctx = new ModuleContext<TArgs, TIn>(
+                callId: stepId,
+                moduleTypeId,
+                args,
+                input,
+                flow);
+
+            var task = entry.ExecuteAsync(ctx);
+            if (task.IsCompletedSuccessfully)
+            {
+                limitBulkhead?.Release();
+                slotBulkhead?.Release();
+                return new ValueTask<Outcome<TOut>>(task.Result);
+            }
+
+            return AwaitWithTimeoutAsync(task, effectiveTimeoutMs, timeoutCode, slotBulkhead, limitBulkhead);
+        }
+        catch (Exception)
+        {
+            limitBulkhead?.Release();
+            slotBulkhead?.Release();
+            return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Fail(ErrorCodes.UnhandledException));
+        }
+
+        static async ValueTask<Outcome<TOut>> AwaitWithTimeoutAsync(
+            ValueTask<Outcome<TOut>> task,
+            int timeoutMs,
+            string timeoutCode,
+            BulkheadLimiter? slotBulkhead,
+            BulkheadLimiter? limitBulkhead)
+        {
+            try
+            {
+                var moduleTask = task.AsTask();
+                var completed = await Task.WhenAny(moduleTask, Task.Delay(timeoutMs)).ConfigureAwait(false);
+                if (completed == moduleTask)
+                {
+                    return await moduleTask.ConfigureAwait(false);
+                }
+
+                _ = moduleTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
+                return Outcome<TOut>.Timeout(timeoutCode);
+            }
+            catch (OperationCanceledException)
+            {
+                return Outcome<TOut>.Canceled();
+            }
+            catch (Exception)
+            {
+                return Outcome<TOut>.Fail(ErrorCodes.UnhandledException);
+            }
+            finally
+            {
+                limitBulkhead?.Release();
+                slotBulkhead?.Release();
+            }
+        }
+    }
+
+    private static int GetRemainingBudgetMs(TimeProvider time, DateTimeOffset deadline)
+    {
+        var remaining = deadline - time.GetUtcNow();
+        var ms = (long)remaining.TotalMilliseconds;
+        if (ms >= int.MaxValue)
+        {
+            return int.MaxValue;
+        }
+
+        return (int)ms;
+    }
+
+    private static (int TimeoutMs, string TimeoutCode) ComputeEffectiveTimeoutMs(int desiredTimeoutMs, int remainingMs)
+    {
+        if (desiredTimeoutMs <= 0 || desiredTimeoutMs > remainingMs)
+        {
+            return (remainingMs, "deadline_timeout");
+        }
+
+        return (desiredTimeoutMs, "timeout");
     }
 }
 
 public sealed class PipelineSlotPlan<TStart, TEnd> : ISlotPlan
 {
     private readonly PipelineExecutor<TStart, TEnd> _executor;
+    private readonly int _maxConcurrency;
 
-    internal PipelineSlotPlan(string slotId, int stepCount, PipelineExecutor<TStart, TEnd> executor)
+    internal PipelineSlotPlan(string slotId, int stepCount, PipelineExecutor<TStart, TEnd> executor, int maxConcurrency)
     {
         ArgumentException.ThrowIfNullOrEmpty(slotId);
 
@@ -199,9 +458,15 @@ public sealed class PipelineSlotPlan<TStart, TEnd> : ISlotPlan
 
         ArgumentNullException.ThrowIfNull(executor);
 
+        if (maxConcurrency < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxConcurrency), maxConcurrency, "MaxConcurrency must be >= 0 (0 means unset).");
+        }
+
         SlotId = slotId;
         StepCount = stepCount;
         _executor = executor;
+        _maxConcurrency = maxConcurrency;
     }
 
     public string SlotId { get; }
@@ -210,11 +475,13 @@ public sealed class PipelineSlotPlan<TStart, TEnd> : ISlotPlan
 
     public int StepCount { get; }
 
-    internal ValueTask<Outcome<TEnd>> ExecuteAsync(TStart input, FlowContext flow, ModuleCatalog modules)
-        => _executor(input, flow, modules);
+    public int MaxConcurrency => _maxConcurrency;
+
+    internal ValueTask<Outcome<TEnd>> ExecuteAsync(TStart input, FlowContext flow, ModuleCatalog modules, FlowExecution exec)
+        => _executor(input, flow, modules, exec);
 }
 
-public delegate ValueTask<Outcome<TOut>> PipelineExecutor<in TIn, TOut>(TIn input, FlowContext flow, ModuleCatalog modules);
+internal delegate ValueTask<Outcome<TOut>> PipelineExecutor<in TIn, TOut>(TIn input, FlowContext flow, ModuleCatalog modules, FlowExecution exec);
 
 internal static class OutcomeMapper
 {
