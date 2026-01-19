@@ -204,8 +204,8 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                 }
             }
 
-            BulkheadLimiter? slotBulkhead = null;
-            BulkheadLimiter? limitBulkhead = null;
+            BulkheadLimiter? attemptSlotBulkheadLimiter = null;
+            BulkheadLimiter? attemptLimitBulkheadLimiter = null;
             if (plan.MaxConcurrency > 0)
             {
                 bulkheads ??= _exec.Bulkheads;
@@ -214,20 +214,7 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                     slotBulkheadKey ??= string.Concat("slot:", _slotId),
                     plan.MaxConcurrency);
 
-                if (!slotBulkheadLimiter.TryAcquire())
-                {
-                    var rejected = Outcome<TOut>.Rejected("bulkhead_rejected");
-                    memoTcs?.TrySetResult(rejected);
-
-                    results[i] = new CallOutcome<TOut>(
-                        call.CallId,
-                        call.ModuleTypeId,
-                        latencyMs: 0,
-                        rejected);
-                    continue;
-                }
-
-                slotBulkhead = slotBulkheadLimiter;
+                attemptSlotBulkheadLimiter = slotBulkheadLimiter;
 
                 var limitKey = policy.Bulkhead.LimitKey;
                 if (limitKey is not null)
@@ -261,29 +248,13 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                         }
                     }
 
-                    if (!limitBulkheadLimiter.TryAcquire())
-                    {
-                        slotBulkhead.Release();
-
-                        var rejected = Outcome<TOut>.Rejected("bulkhead_rejected");
-                        memoTcs?.TrySetResult(rejected);
-
-                        results[i] = new CallOutcome<TOut>(
-                            call.CallId,
-                            call.ModuleTypeId,
-                            latencyMs: 0,
-                            rejected);
-                        continue;
-                    }
-
-                    limitBulkhead = limitBulkheadLimiter;
+                    attemptLimitBulkheadLimiter = limitBulkheadLimiter;
                 }
             }
 
             var startTimestamp = time.GetTimestamp();
 
-            var (effectiveTimeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(policy.TimeoutMs, remainingMs);
-            var outcomeTask = ExecuteWithTimeoutAsync(call, input, _flow, _modules, effectiveTimeoutMs, timeoutCode, slotBulkhead, limitBulkhead);
+            var outcomeTask = ExecuteWithRetryAsync(call, input, _flow, _modules, policy, remainingMs, attemptSlotBulkheadLimiter, attemptLimitBulkheadLimiter, time);
             if (memoTcs is not null)
             {
                 outcomeTask = SetMemoAsync(outcomeTask, memoTcs);
@@ -377,6 +348,138 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             }
 
             return (desiredTimeoutMs, "timeout");
+        }
+
+        static ValueTask<Outcome<TOut>> ExecuteWithRetryAsync(
+            IParallelSlotCall<TIn, TOut> call,
+            TIn input,
+            FlowContext flow,
+            ModuleCatalog modules,
+            CallPolicy policy,
+            int remainingMs,
+            BulkheadLimiter? slotBulkheadLimiter,
+            BulkheadLimiter? limitBulkheadLimiter,
+            TimeProvider time)
+        {
+            var maxAttempts = policy.Retry.MaxAttempts;
+
+            var attempt = 1;
+            var (effectiveTimeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(policy.TimeoutMs, remainingMs);
+            var task = ExecuteAttemptWithBulkheadsAsync(call, input, flow, modules, effectiveTimeoutMs, timeoutCode, slotBulkheadLimiter, limitBulkheadLimiter);
+
+            if (maxAttempts <= 1)
+            {
+                return task;
+            }
+
+            if (!task.IsCompletedSuccessfully)
+            {
+                return AwaitRetryAsync(task, attempt, maxAttempts, call, input, flow, modules, policy, slotBulkheadLimiter, limitBulkheadLimiter, time);
+            }
+
+            var outcome = task.Result;
+            if (outcome.IsOk || attempt >= maxAttempts || !policy.Retry.ShouldRetry(outcome.Kind))
+            {
+                return new ValueTask<Outcome<TOut>>(outcome);
+            }
+
+            while (true)
+            {
+                remainingMs = GetRemainingBudgetMs(time, flow.Deadline);
+                if (remainingMs <= 0)
+                {
+                    return new ValueTask<Outcome<TOut>>(outcome);
+                }
+
+                attempt++;
+                (effectiveTimeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(policy.TimeoutMs, remainingMs);
+
+                task = ExecuteAttemptWithBulkheadsAsync(call, input, flow, modules, effectiveTimeoutMs, timeoutCode, slotBulkheadLimiter, limitBulkheadLimiter);
+                if (!task.IsCompletedSuccessfully)
+                {
+                    return AwaitRetryAsync(task, attempt, maxAttempts, call, input, flow, modules, policy, slotBulkheadLimiter, limitBulkheadLimiter, time);
+                }
+
+                outcome = task.Result;
+
+                if (outcome.IsOk || attempt >= maxAttempts || !policy.Retry.ShouldRetry(outcome.Kind))
+                {
+                    return new ValueTask<Outcome<TOut>>(outcome);
+                }
+            }
+
+            static async ValueTask<Outcome<TOut>> AwaitRetryAsync(
+                ValueTask<Outcome<TOut>> task,
+                int attempt,
+                int maxAttempts,
+                IParallelSlotCall<TIn, TOut> call,
+                TIn input,
+                FlowContext flow,
+                ModuleCatalog modules,
+                CallPolicy policy,
+                BulkheadLimiter? slotBulkheadLimiter,
+                BulkheadLimiter? limitBulkheadLimiter,
+                TimeProvider time)
+            {
+                var outcome = await task.ConfigureAwait(false);
+
+                while (true)
+                {
+                    if (outcome.IsOk || attempt >= maxAttempts || !policy.Retry.ShouldRetry(outcome.Kind))
+                    {
+                        return outcome;
+                    }
+
+                    var remainingMs = GetRemainingBudgetMs(time, flow.Deadline);
+                    if (remainingMs <= 0)
+                    {
+                        return outcome;
+                    }
+
+                    attempt++;
+
+                    var (timeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(policy.TimeoutMs, remainingMs);
+                    outcome = await ExecuteAttemptWithBulkheadsAsync(call, input, flow, modules, timeoutMs, timeoutCode, slotBulkheadLimiter, limitBulkheadLimiter)
+                        .ConfigureAwait(false);
+                }
+            }
+        }
+
+        static ValueTask<Outcome<TOut>> ExecuteAttemptWithBulkheadsAsync(
+            IParallelSlotCall<TIn, TOut> call,
+            TIn input,
+            FlowContext flow,
+            ModuleCatalog modules,
+            int timeoutMs,
+            string timeoutCode,
+            BulkheadLimiter? slotBulkheadLimiter,
+            BulkheadLimiter? limitBulkheadLimiter)
+        {
+            BulkheadLimiter? acquiredSlotBulkhead = null;
+            BulkheadLimiter? acquiredLimitBulkhead = null;
+
+            if (slotBulkheadLimiter is not null)
+            {
+                if (!slotBulkheadLimiter.TryAcquire())
+                {
+                    return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Rejected("bulkhead_rejected"));
+                }
+
+                acquiredSlotBulkhead = slotBulkheadLimiter;
+            }
+
+            if (limitBulkheadLimiter is not null)
+            {
+                if (!limitBulkheadLimiter.TryAcquire())
+                {
+                    acquiredSlotBulkhead?.Release();
+                    return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Rejected("bulkhead_rejected"));
+                }
+
+                acquiredLimitBulkhead = limitBulkheadLimiter;
+            }
+
+            return ExecuteWithTimeoutAsync(call, input, flow, modules, timeoutMs, timeoutCode, acquiredSlotBulkhead, acquiredLimitBulkhead);
         }
 
         static ValueTask<Outcome<TOut>> ExecuteWithTimeoutAsync(

@@ -6,8 +6,14 @@ public readonly struct CallPolicy
     private readonly GatePolicy _gate;
     private readonly BulkheadPolicy _bulkhead;
     private readonly MemoPolicy _memo;
+    private readonly RetryPolicy _retry;
 
     public CallPolicy(int timeoutMs, GatePolicy gate, BulkheadPolicy bulkhead, MemoPolicy memo)
+        : this(timeoutMs, gate, bulkhead, memo, retry: default)
+    {
+    }
+
+    public CallPolicy(int timeoutMs, GatePolicy gate, BulkheadPolicy bulkhead, MemoPolicy memo, RetryPolicy retry)
     {
         if (timeoutMs < 0)
         {
@@ -18,6 +24,7 @@ public readonly struct CallPolicy
         _gate = gate;
         _bulkhead = bulkhead;
         _memo = memo;
+        _retry = retry;
     }
 
     public int TimeoutMs => _timeoutMs;
@@ -28,9 +35,52 @@ public readonly struct CallPolicy
 
     public MemoPolicy Memo => _memo;
 
+    public RetryPolicy Retry => _retry;
+
     public bool HasTimeout => _timeoutMs != 0;
 
-    public CallPolicy WithTimeoutMs(int timeoutMs) => new(timeoutMs, _gate, _bulkhead, _memo);
+    public CallPolicy WithTimeoutMs(int timeoutMs) => new(timeoutMs, _gate, _bulkhead, _memo, _retry);
+}
+
+[Flags]
+public enum RetryOn : byte
+{
+    None = 0,
+    Timeout = 1 << 0,
+    Rejected = 1 << 1,
+    Fail = 1 << 2,
+}
+
+public readonly struct RetryPolicy
+{
+    private readonly int _maxAttempts;
+    private readonly RetryOn _on;
+
+    public RetryPolicy(int maxAttempts, RetryOn on)
+    {
+        if (maxAttempts <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxAttempts), maxAttempts, "MaxAttempts must be > 0.");
+        }
+
+        _maxAttempts = maxAttempts;
+        _on = on;
+    }
+
+    public int MaxAttempts => _maxAttempts <= 0 ? 1 : _maxAttempts;
+
+    public RetryOn On => _on;
+
+    public bool IsEnabled => MaxAttempts > 1;
+
+    public bool ShouldRetry(OutcomeKind kind)
+        => kind switch
+        {
+            OutcomeKind.Timeout => (_on & RetryOn.Timeout) != 0,
+            OutcomeKind.Rejected => (_on & RetryOn.Rejected) != 0,
+            OutcomeKind.Fail => (_on & RetryOn.Fail) != 0,
+            _ => false,
+        };
 }
 
 public readonly struct BulkheadPolicy

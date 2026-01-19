@@ -368,7 +368,7 @@ public static class PipelineSlotPlan
                 return new ValueTask<Outcome<TOut>>(completedTask);
             }
 
-            var outcomeTask = ExecuteCoreAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, input, flow, modules, exec, remainingMs);
+            var outcomeTask = ExecuteCoreWithRetryAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, input, flow, modules, exec, remainingMs);
             if (outcomeTask.IsCompletedSuccessfully)
             {
                 var outcome = outcomeTask.Result;
@@ -379,7 +379,7 @@ public static class PipelineSlotPlan
             return ExecuteAndStoreCompletedMemoAsync(outcomeTask, exec.Memo, memoKey);
         }
 
-        return ExecuteCoreAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, input, flow, modules, exec, remainingMs);
+        return ExecuteCoreWithRetryAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, input, flow, modules, exec, remainingMs);
     }
 
     private static async ValueTask<Outcome<TOut>> ExecuteAndSetMemoAsync<TArgs, TIn, TOut>(
@@ -397,7 +397,7 @@ public static class PipelineSlotPlan
         int remainingMs)
         where TArgs : notnull
     {
-        var outcome = await ExecuteCoreAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, input, flow, modules, exec, remainingMs)
+        var outcome = await ExecuteCoreWithRetryAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, input, flow, modules, exec, remainingMs)
             .ConfigureAwait(false);
         memoTcs.TrySetResult(outcome);
         return outcome;
@@ -411,6 +411,100 @@ public static class PipelineSlotPlan
         var outcome = await task.ConfigureAwait(false);
         store.TryAddCompleted(memoKey, outcome);
         return outcome;
+    }
+
+    private static ValueTask<Outcome<TOut>> ExecuteCoreWithRetryAsync<TArgs, TIn, TOut>(
+        string slotId,
+        int slotMaxConcurrency,
+        string stepId,
+        string moduleTypeId,
+        TArgs args,
+        CallPolicy policy,
+        TIn input,
+        FlowContext flow,
+        ModuleCatalog modules,
+        FlowExecution exec,
+        int remainingMs)
+        where TArgs : notnull
+    {
+        var maxAttempts = policy.Retry.MaxAttempts;
+        if (maxAttempts <= 1)
+        {
+            return ExecuteCoreAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, input, flow, modules, exec, remainingMs);
+        }
+
+        var attempt = 1;
+        var task = ExecuteCoreAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, input, flow, modules, exec, remainingMs);
+        if (!task.IsCompletedSuccessfully)
+        {
+            return AwaitRetryAsync(task, attempt, maxAttempts, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, input, flow, modules, exec);
+        }
+
+        var outcome = task.Result;
+        if (outcome.IsOk || attempt >= maxAttempts || !policy.Retry.ShouldRetry(outcome.Kind))
+        {
+            return new ValueTask<Outcome<TOut>>(outcome);
+        }
+
+        while (true)
+        {
+            remainingMs = GetRemainingBudgetMs(flow.TimeProvider, flow.Deadline);
+            if (remainingMs <= 0)
+            {
+                return new ValueTask<Outcome<TOut>>(outcome);
+            }
+
+            attempt++;
+
+            task = ExecuteCoreAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, input, flow, modules, exec, remainingMs);
+            if (!task.IsCompletedSuccessfully)
+            {
+                return AwaitRetryAsync(task, attempt, maxAttempts, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, input, flow, modules, exec);
+            }
+
+            outcome = task.Result;
+
+            if (outcome.IsOk || attempt >= maxAttempts || !policy.Retry.ShouldRetry(outcome.Kind))
+            {
+                return new ValueTask<Outcome<TOut>>(outcome);
+            }
+        }
+
+        static async ValueTask<Outcome<TOut>> AwaitRetryAsync(
+            ValueTask<Outcome<TOut>> task,
+            int attempt,
+            int maxAttempts,
+            string slotId,
+            int slotMaxConcurrency,
+            string stepId,
+            string moduleTypeId,
+            TArgs args,
+            CallPolicy policy,
+            TIn input,
+            FlowContext flow,
+            ModuleCatalog modules,
+            FlowExecution exec)
+        {
+            var outcome = await task.ConfigureAwait(false);
+
+            while (true)
+            {
+                if (outcome.IsOk || attempt >= maxAttempts || !policy.Retry.ShouldRetry(outcome.Kind))
+                {
+                    return outcome;
+                }
+
+                var remainingMs = GetRemainingBudgetMs(flow.TimeProvider, flow.Deadline);
+                if (remainingMs <= 0)
+                {
+                    return outcome;
+                }
+
+                attempt++;
+                outcome = await ExecuteCoreAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, input, flow, modules, exec, remainingMs)
+                    .ConfigureAwait(false);
+            }
+        }
     }
 
     private static ValueTask<Outcome<TOut>> ExecuteCoreAsync<TArgs, TIn, TOut>(

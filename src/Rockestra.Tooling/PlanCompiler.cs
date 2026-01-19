@@ -779,6 +779,18 @@ public static class PlanCompiler
                 continue;
             }
 
+            if (policy.Retry.IsEnabled &&
+                catalog.TryGetMetadata(moduleTypeId, out var metadata) &&
+                metadata.Semantics == ModuleSemantics.AtMostOnce)
+            {
+                diagnostics.Add(new PlanDiagnostic(
+                    Severity: PlanDiagnosticSeverity.Error,
+                    Code: CodePoliciesBindingFailed,
+                    Message: $"Retry is not allowed for AtMostOnce modules. call_id='{call.CallId}', module_type_id='{moduleTypeId}'.",
+                    Path: $"{policiesPath}.retry"));
+                continue;
+            }
+
             if (!policy.HasTimeout && slotDefaultTimeoutMs != 0)
             {
                 policy = policy.WithTimeoutMs(slotDefaultTimeoutMs);
@@ -1089,6 +1101,18 @@ public static class PlanCompiler
             var policiesPath = $"{path}.policies";
             if (!TryBindCallPolicy(step.Policies, policiesPath, out var policy, diagnostics))
             {
+                continue;
+            }
+
+            if (policy.Retry.IsEnabled &&
+                catalog.TryGetMetadata(moduleTypeId, out var metadata) &&
+                metadata.Semantics == ModuleSemantics.AtMostOnce)
+            {
+                diagnostics.Add(new PlanDiagnostic(
+                    Severity: PlanDiagnosticSeverity.Error,
+                    Code: CodePoliciesBindingFailed,
+                    Message: $"Retry is not allowed for AtMostOnce modules. step_id='{step.StepId}', module_type_id='{moduleTypeId}'.",
+                    Path: $"{policiesPath}.retry"));
                 continue;
             }
 
@@ -1626,6 +1650,7 @@ public static class PlanCompiler
         var gate = default(GatePolicy);
         var bulkhead = default(BulkheadPolicy);
         var memo = default(MemoPolicy);
+        var retry = default(RetryPolicy);
 
         foreach (var prop in json.EnumerateObject())
         {
@@ -1689,6 +1714,15 @@ public static class PlanCompiler
 
                     break;
 
+                case "retry":
+                    if (!TryBindRetry(prop.Value, $"{policiesPath}.retry", out retry, diagnostics))
+                    {
+                        policy = default;
+                        return false;
+                    }
+
+                    break;
+
                 default:
                     diagnostics.Add(new PlanDiagnostic(
                         Severity: PlanDiagnosticSeverity.Error,
@@ -1700,8 +1734,182 @@ public static class PlanCompiler
             }
         }
 
-        policy = new CallPolicy(timeoutMs, gate, bulkhead, memo);
+        policy = new CallPolicy(timeoutMs, gate, bulkhead, memo, retry);
         return true;
+    }
+
+    private static bool TryBindRetry(JsonElement element, string retryPath, out RetryPolicy retry, List<PlanDiagnostic> diagnostics)
+    {
+        if (element.ValueKind == JsonValueKind.Null)
+        {
+            retry = default;
+            return true;
+        }
+
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            diagnostics.Add(new PlanDiagnostic(
+                Severity: PlanDiagnosticSeverity.Error,
+                Code: CodePoliciesBindingFailed,
+                Message: "'retry' must be a JSON object.",
+                Path: retryPath));
+            retry = default;
+            return false;
+        }
+
+        var maxAttempts = 0;
+        var on = RetryOn.None;
+
+        foreach (var prop in element.EnumerateObject())
+        {
+            switch (prop.Name)
+            {
+                case "max_attempts":
+                    if (prop.Value.ValueKind == JsonValueKind.Null)
+                    {
+                        maxAttempts = 0;
+                        break;
+                    }
+
+                    if (prop.Value.ValueKind != JsonValueKind.Number || !prop.Value.TryGetInt32(out maxAttempts))
+                    {
+                        diagnostics.Add(new PlanDiagnostic(
+                            Severity: PlanDiagnosticSeverity.Error,
+                            Code: CodePoliciesBindingFailed,
+                            Message: "'policies.retry.max_attempts' must be an integer.",
+                            Path: $"{retryPath}.max_attempts"));
+                        retry = default;
+                        return false;
+                    }
+
+                    if (maxAttempts <= 0)
+                    {
+                        diagnostics.Add(new PlanDiagnostic(
+                            Severity: PlanDiagnosticSeverity.Error,
+                            Code: CodePoliciesBindingFailed,
+                            Message: "'policies.retry.max_attempts' must be > 0 when set.",
+                            Path: $"{retryPath}.max_attempts"));
+                        retry = default;
+                        return false;
+                    }
+
+                    break;
+
+                case "on":
+                    if (prop.Value.ValueKind == JsonValueKind.Null)
+                    {
+                        on = RetryOn.None;
+                        break;
+                    }
+
+                    if (prop.Value.ValueKind != JsonValueKind.Array)
+                    {
+                        diagnostics.Add(new PlanDiagnostic(
+                            Severity: PlanDiagnosticSeverity.Error,
+                            Code: CodePoliciesBindingFailed,
+                            Message: "'policies.retry.on' must be an array of strings.",
+                            Path: $"{retryPath}.on"));
+                        retry = default;
+                        return false;
+                    }
+
+                    var index = 0;
+                    foreach (var item in prop.Value.EnumerateArray())
+                    {
+                        if (item.ValueKind != JsonValueKind.String)
+                        {
+                            diagnostics.Add(new PlanDiagnostic(
+                                Severity: PlanDiagnosticSeverity.Error,
+                                Code: CodePoliciesBindingFailed,
+                                Message: "'policies.retry.on' must be an array of strings.",
+                                Path: $"{retryPath}.on[{index}]"));
+                            retry = default;
+                            return false;
+                        }
+
+                        var value = item.GetString();
+                        if (string.IsNullOrEmpty(value))
+                        {
+                            diagnostics.Add(new PlanDiagnostic(
+                                Severity: PlanDiagnosticSeverity.Error,
+                                Code: CodePoliciesBindingFailed,
+                                Message: "'policies.retry.on' cannot contain null/empty strings.",
+                                Path: $"{retryPath}.on[{index}]"));
+                            retry = default;
+                            return false;
+                        }
+
+                        if (!TryParseRetryOn(value, out var parsed))
+                        {
+                            diagnostics.Add(new PlanDiagnostic(
+                                Severity: PlanDiagnosticSeverity.Error,
+                                Code: CodePoliciesBindingFailed,
+                                Message: $"Unsupported retry outcome '{value}'. Expected one of: 'timeout', 'rejected', 'fail'.",
+                                Path: $"{retryPath}.on[{index}]"));
+                            retry = default;
+                            return false;
+                        }
+
+                        on |= parsed;
+                        index++;
+                    }
+
+                    break;
+
+                default:
+                    diagnostics.Add(new PlanDiagnostic(
+                        Severity: PlanDiagnosticSeverity.Error,
+                        Code: CodePoliciesBindingFailed,
+                        Message: $"Unknown retry field '{prop.Name}'.",
+                        Path: $"{retryPath}.{prop.Name}"));
+                    retry = default;
+                    return false;
+            }
+        }
+
+        if (maxAttempts > 1 && on == RetryOn.None)
+        {
+            diagnostics.Add(new PlanDiagnostic(
+                Severity: PlanDiagnosticSeverity.Error,
+                Code: CodePoliciesBindingFailed,
+                Message: "Missing required non-empty array: 'policies.retry.on' when 'policies.retry.max_attempts' > 1.",
+                Path: $"{retryPath}.on"));
+            retry = default;
+            return false;
+        }
+
+        if (maxAttempts == 0)
+        {
+            retry = on == RetryOn.None ? default : new RetryPolicy(maxAttempts: 1, on);
+            return true;
+        }
+
+        retry = new RetryPolicy(maxAttempts, on);
+        return true;
+    }
+
+    private static bool TryParseRetryOn(string value, out RetryOn on)
+    {
+        if (string.Equals(value, "timeout", StringComparison.OrdinalIgnoreCase))
+        {
+            on = RetryOn.Timeout;
+            return true;
+        }
+
+        if (string.Equals(value, "rejected", StringComparison.OrdinalIgnoreCase))
+        {
+            on = RetryOn.Rejected;
+            return true;
+        }
+
+        if (string.Equals(value, "fail", StringComparison.OrdinalIgnoreCase))
+        {
+            on = RetryOn.Fail;
+            return true;
+        }
+
+        on = default;
+        return false;
     }
 
     private static bool TryBindGate(JsonElement element, string gatePath, out GatePolicy gate, List<PlanDiagnostic> diagnostics)
