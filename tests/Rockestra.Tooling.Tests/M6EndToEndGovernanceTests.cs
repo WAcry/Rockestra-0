@@ -144,7 +144,7 @@ public sealed class M6EndToEndGovernanceTests
     }
 
     [Fact]
-    public async Task EndToEnd_gate_out_emits_gate_out_code()
+    public async Task EndToEnd_gate_out_is_pass_through_for_type_preserving_pipeline_step()
     {
         var mod = new DelayModule();
 
@@ -226,8 +226,9 @@ public sealed class M6EndToEndGovernanceTests
 
         var outcome = await host.ExecuteAsync<int>("f1", flow);
 
-        Assert.Equal(OutcomeKind.Skipped, outcome.Kind);
-        Assert.Equal("gate_out", outcome.Code);
+        Assert.True(outcome.IsOk);
+        Assert.Equal(OutcomeKind.Ok, outcome.Kind);
+        Assert.Equal(0, outcome.Value);
         Assert.Equal(0, mod.Executions);
     }
 

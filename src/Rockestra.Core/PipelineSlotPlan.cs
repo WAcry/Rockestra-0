@@ -136,6 +136,7 @@ public static class PipelineSlotPlan
                 moduleTypeId,
                 args,
                 policy,
+                prevOutcome.Kind,
                 prevOutcome.Value,
                 flow,
                 modules,
@@ -169,6 +170,7 @@ public static class PipelineSlotPlan
                     moduleTypeId,
                     args,
                     policy,
+                    prevOutcome.Kind,
                     prevOutcome.Value,
                     flow,
                     modules,
@@ -209,6 +211,7 @@ public static class PipelineSlotPlan
                 moduleTypeId,
                 args,
                 policy,
+                prevOutcome.Kind,
                 prevOutcome.Value,
                 flow,
                 modules,
@@ -243,6 +246,7 @@ public static class PipelineSlotPlan
                     moduleTypeId,
                     args,
                     policy,
+                    prevOutcome.Kind,
                     prevOutcome.Value,
                     flow,
                     modules,
@@ -258,6 +262,7 @@ public static class PipelineSlotPlan
         string moduleTypeId,
         TArgs args,
         CallPolicy policy,
+        OutcomeKind inputKind,
         TIn input,
         FlowContext flow,
         ModuleCatalog modules,
@@ -266,6 +271,12 @@ public static class PipelineSlotPlan
     {
         if (policy.Gate.IsEnabled && !GateEvaluator.IsInGate(policy.Gate, FlowAttributesProvider.Get(flow)))
         {
+            if (typeof(TIn) == typeof(TOut))
+            {
+                var value = System.Runtime.CompilerServices.Unsafe.As<TIn, TOut>(ref input);
+                return new ValueTask<Outcome<TOut>>(inputKind == OutcomeKind.Fallback ? Outcome<TOut>.Fallback(value) : Outcome<TOut>.Ok(value));
+            }
+
             return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Skipped("gate_out"));
         }
 

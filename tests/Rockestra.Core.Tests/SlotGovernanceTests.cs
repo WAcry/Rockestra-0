@@ -55,6 +55,32 @@ public sealed class SlotGovernanceTests
         }
     }
 
+    private sealed record AddArgs(int Delta);
+
+    private sealed class AddModule : IModule<AddArgs, int, int>
+    {
+        public int Executions;
+
+        public ValueTask<Outcome<int>> ExecuteAsync(ModuleContext<AddArgs, int> ctx)
+        {
+            Executions++;
+            return new ValueTask<Outcome<int>>(Outcome<int>.Ok(ctx.Input + ctx.Args.Delta));
+        }
+    }
+
+    private sealed record FallbackArgs(int Value);
+
+    private sealed class FallbackModule : IModule<FallbackArgs, int, int>
+    {
+        public int Executions;
+
+        public ValueTask<Outcome<int>> ExecuteAsync(ModuleContext<FallbackArgs, int> ctx)
+        {
+            Executions++;
+            return new ValueTask<Outcome<int>>(Outcome<int>.Fallback(ctx.Args.Value));
+        }
+    }
+
     [Fact]
     public async Task ParallelSlot_skips_calls_when_gate_out()
     {
@@ -274,7 +300,7 @@ public sealed class SlotGovernanceTests
     }
 
     [Fact]
-    public async Task PipelineSlot_skips_when_gate_out()
+    public async Task PipelineSlot_passes_through_when_single_type_preserving_step_is_gated_out()
     {
         var mod = new DelayModule();
 
@@ -327,9 +353,145 @@ public sealed class SlotGovernanceTests
 
         var outcome = await host.ExecuteAsync<int>("f1", flow);
 
-        Assert.Equal(OutcomeKind.Skipped, outcome.Kind);
-        Assert.Equal("gate_out", outcome.Code);
+        Assert.True(outcome.IsOk);
+        Assert.Equal(OutcomeKind.Ok, outcome.Kind);
+        Assert.Equal(0, outcome.Value);
         Assert.Equal(0, mod.Executions);
+    }
+
+    [Fact]
+    public async Task PipelineSlot_continues_after_type_preserving_gate_out()
+    {
+        var gated = new DelayModule();
+        var add = new AddModule();
+
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<DelayModule, DelayArgs, int, int>(
+                moduleTypeId: "delay",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: gated)
+            .AddSingleton<AddModule, AddArgs, int, int>(
+                moduleTypeId: "add",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: add)
+            .Build();
+
+        var attrs = new TestFlowAttributes(new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["env"] = "prod",
+        });
+
+        var gate = new GatePolicy(
+            attrs: [new GateAttr("env", "staging")],
+            rollout: GateRollout.Unset);
+
+        var slotPlans = new PlanInstanceBuilder()
+            .Add(
+                flowId: "f1",
+                slotPlan: PipelineSlotPlan
+                    .Create<int>(slotId: "pipe", maxConcurrency: 0)
+                    .Step("s1", moduleTypeId: "delay", args: new DelayArgs(DelayMs: 1), policy: new CallPolicy(timeoutMs: 0, gate, bulkhead: default, memo: default))
+                    .Step("s2", moduleTypeId: "add", args: new AddArgs(Delta: 7))
+                    .Build())
+            .Build();
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<int>(
+                flowId: "f1",
+                declaredSlotIds: ["pipe"],
+                async ctx =>
+                {
+                    return await ctx.Slot("pipe")
+                        .Pipeline<int, int>()
+                        .Invoke(0);
+                })
+            .Build();
+
+        var host = new FlowHost(registry, catalog);
+
+        var flow = new FlowContext(
+            services: new AttributesServiceProvider(attrs),
+            cancellationToken: CancellationToken.None,
+            deadline: DateTimeOffset.UtcNow.AddSeconds(10),
+            timeProvider: TimeProvider.System,
+            slotPlans);
+
+        var outcome = await host.ExecuteAsync<int>("f1", flow);
+
+        Assert.True(outcome.IsOk);
+        Assert.Equal(7, outcome.Value);
+        Assert.Equal(0, gated.Executions);
+        Assert.Equal(1, add.Executions);
+    }
+
+    [Fact]
+    public async Task PipelineSlot_preserves_fallback_when_type_preserving_step_is_gated_out()
+    {
+        var fallback = new FallbackModule();
+        var gated = new AddModule();
+
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<FallbackModule, FallbackArgs, int, int>(
+                moduleTypeId: "fallback",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: fallback)
+            .AddSingleton<AddModule, AddArgs, int, int>(
+                moduleTypeId: "add",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: gated)
+            .Build();
+
+        var attrs = new TestFlowAttributes(new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["env"] = "prod",
+        });
+
+        var gate = new GatePolicy(
+            attrs: [new GateAttr("env", "staging")],
+            rollout: GateRollout.Unset);
+
+        var slotPlans = new PlanInstanceBuilder()
+            .Add(
+                flowId: "f1",
+                slotPlan: PipelineSlotPlan
+                    .Create<int>(slotId: "pipe", maxConcurrency: 0)
+                    .Step("s1", moduleTypeId: "fallback", args: new FallbackArgs(Value: 123))
+                    .Step("s2", moduleTypeId: "add", args: new AddArgs(Delta: 7), policy: new CallPolicy(timeoutMs: 0, gate, bulkhead: default, memo: default))
+                    .Build())
+            .Build();
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<int>(
+                flowId: "f1",
+                declaredSlotIds: ["pipe"],
+                async ctx =>
+                {
+                    return await ctx.Slot("pipe")
+                        .Pipeline<int, int>()
+                        .Invoke(0);
+                })
+            .Build();
+
+        var host = new FlowHost(registry, catalog);
+
+        var flow = new FlowContext(
+            services: new AttributesServiceProvider(attrs),
+            cancellationToken: CancellationToken.None,
+            deadline: DateTimeOffset.UtcNow.AddSeconds(10),
+            timeProvider: TimeProvider.System,
+            slotPlans);
+
+        var outcome = await host.ExecuteAsync<int>("f1", flow);
+
+        Assert.True(outcome.IsOk);
+        Assert.Equal(OutcomeKind.Fallback, outcome.Kind);
+        Assert.Equal(123, outcome.Value);
+        Assert.Equal(1, fallback.Executions);
+        Assert.Equal(0, gated.Executions);
     }
 
     [Fact]
