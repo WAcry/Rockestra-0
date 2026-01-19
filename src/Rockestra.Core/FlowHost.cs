@@ -29,21 +29,34 @@ public sealed class FlowHost
 
             if (!outcomeTask.IsCompletedSuccessfully)
             {
-                return AwaitWithExceptionBoundaryAsync(outcomeTask);
+                return AwaitWithExceptionBoundaryAsync(outcomeTask, flowContext.CancellationToken);
             }
 
             return new ValueTask<Outcome<TOut>>(outcomeTask.Result);
+        }
+        catch (OperationCanceledException)
+        {
+            return new ValueTask<Outcome<TOut>>(
+                flowContext.CancellationToken.IsCancellationRequested
+                    ? Outcome<TOut>.Canceled()
+                    : Outcome<TOut>.Fail(ErrorCodes.UnexpectedCancellation));
         }
         catch (Exception)
         {
             return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Fail(ErrorCodes.UnhandledException));
         }
 
-        static async ValueTask<Outcome<TOut>> AwaitWithExceptionBoundaryAsync(ValueTask<Outcome<TOut>> outcomeTask)
+        static async ValueTask<Outcome<TOut>> AwaitWithExceptionBoundaryAsync(ValueTask<Outcome<TOut>> outcomeTask, CancellationToken flowCancellationToken)
         {
             try
             {
                 return await outcomeTask.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return flowCancellationToken.IsCancellationRequested
+                    ? Outcome<TOut>.Canceled()
+                    : Outcome<TOut>.Fail(ErrorCodes.UnexpectedCancellation);
             }
             catch (Exception)
             {

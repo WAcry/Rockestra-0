@@ -2,6 +2,8 @@ namespace Rockestra.Core;
 
 public readonly struct ModuleContext<TArgs, TIn>
 {
+    private readonly CancellationToken _cancellationToken;
+
     public ModuleContext(
         string callId,
         string moduleTypeId,
@@ -23,6 +25,19 @@ public readonly struct ModuleContext<TArgs, TIn>
         Args = args;
         Input = input;
         Flow = flow;
+        _cancellationToken = flow.CancellationToken;
+    }
+
+    public ModuleContext(
+        string callId,
+        string moduleTypeId,
+        TArgs args,
+        TIn input,
+        FlowContext flow,
+        CancellationToken cancellationToken)
+        : this(callId, moduleTypeId, args, input, flow)
+    {
+        _cancellationToken = cancellationToken;
     }
 
     public string CallId { get; }
@@ -37,7 +52,7 @@ public readonly struct ModuleContext<TArgs, TIn>
 
     public IServiceProvider Services => Flow.Services;
 
-    public CancellationToken CancellationToken => Flow.CancellationToken;
+    public CancellationToken CancellationToken => _cancellationToken;
 
     public DateTimeOffset Deadline => Flow.Deadline;
 

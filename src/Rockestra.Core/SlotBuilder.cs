@@ -320,20 +320,35 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             BulkheadLimiter? slotBulkhead,
             BulkheadLimiter? limitBulkhead)
         {
+            var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(flow.CancellationToken);
             try
             {
-                var task = call.ExecuteAsync(input, flow, modules);
+                var task = call.ExecuteAsync(input, flow, modules, attemptCts.Token);
                 if (task.IsCompletedSuccessfully)
                 {
+                    attemptCts.Dispose();
                     limitBulkhead?.Release();
                     slotBulkhead?.Release();
                     return new ValueTask<Outcome<TOut>>(task.Result);
                 }
 
-                return AwaitWithTimeoutAsync(task, timeoutMs, timeoutCode, slotBulkhead, limitBulkhead);
+                return AwaitWithTimeoutAsync(task, attemptCts, timeoutMs, timeoutCode, slotBulkhead, limitBulkhead);
+            }
+            catch (OperationCanceledException)
+            {
+                var isCanceled = attemptCts.IsCancellationRequested;
+                attemptCts.Dispose();
+                limitBulkhead?.Release();
+                slotBulkhead?.Release();
+
+                return new ValueTask<Outcome<TOut>>(
+                    isCanceled
+                        ? Outcome<TOut>.Canceled()
+                        : Outcome<TOut>.Fail(ErrorCodes.UnexpectedCancellation));
             }
             catch (Exception)
             {
+                attemptCts.Dispose();
                 limitBulkhead?.Release();
                 slotBulkhead?.Release();
                 return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Fail(ErrorCodes.UnhandledException));
@@ -341,11 +356,13 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
 
             static async ValueTask<Outcome<TOut>> AwaitWithTimeoutAsync(
                 ValueTask<Outcome<TOut>> task,
+                CancellationTokenSource attemptCts,
                 int timeoutMs,
                 string timeoutCode,
                 BulkheadLimiter? slotBulkhead,
                 BulkheadLimiter? limitBulkhead)
             {
+                var disposeAttemptCtsInFinally = true;
                 try
                 {
                     var moduleTask = task.AsTask();
@@ -355,12 +372,28 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                         return await moduleTask.ConfigureAwait(false);
                     }
 
-                    _ = moduleTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
+                    attemptCts.Cancel();
+                    disposeAttemptCtsInFinally = false;
+
+                    _ = moduleTask.ContinueWith(
+                        static (t, state) =>
+                        {
+                            if (t.IsFaulted)
+                            {
+                                _ = t.Exception;
+                            }
+
+                            ((CancellationTokenSource)state!).Dispose();
+                        },
+                        attemptCts,
+                        TaskContinuationOptions.ExecuteSynchronously);
                     return Outcome<TOut>.Timeout(timeoutCode);
                 }
                 catch (OperationCanceledException)
                 {
-                    return Outcome<TOut>.Canceled();
+                    return attemptCts.IsCancellationRequested
+                        ? Outcome<TOut>.Canceled()
+                        : Outcome<TOut>.Fail(ErrorCodes.UnexpectedCancellation);
                 }
                 catch (Exception)
                 {
@@ -370,6 +403,11 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                 {
                     limitBulkhead?.Release();
                     slotBulkhead?.Release();
+
+                    if (disposeAttemptCtsInFinally)
+                    {
+                        attemptCts.Dispose();
+                    }
                 }
             }
         }

@@ -1,0 +1,340 @@
+namespace Rockestra.Core.Tests;
+
+public sealed class CancellationSemanticsTests
+{
+    private sealed class EmptyServiceProvider : IServiceProvider
+    {
+        public object? GetService(Type serviceType) => null;
+    }
+
+    private sealed record NoArgs;
+
+    private sealed class SelfCanceledModule : IModule<NoArgs, int, int>
+    {
+        public ValueTask<Outcome<int>> ExecuteAsync(ModuleContext<NoArgs, int> ctx)
+            => new(Task.FromCanceled<Outcome<int>>(new CancellationToken(canceled: true)));
+    }
+
+    private sealed class ThrowIfCanceledModule : IModule<NoArgs, int, int>
+    {
+        public ValueTask<Outcome<int>> ExecuteAsync(ModuleContext<NoArgs, int> ctx)
+        {
+            ctx.CancellationToken.ThrowIfCancellationRequested();
+            return new ValueTask<Outcome<int>>(Outcome<int>.Ok(ctx.Input));
+        }
+    }
+
+    private sealed class HangUntilCanceledModule : IModule<NoArgs, int, int>
+    {
+        private readonly ManualResetEventSlim _cancellationRequested = new(initialState: false);
+
+        public bool WaitForCancellation(TimeSpan timeout) => _cancellationRequested.Wait(timeout);
+
+        public async ValueTask<Outcome<int>> ExecuteAsync(ModuleContext<NoArgs, int> ctx)
+        {
+            using var _ = ctx.CancellationToken.Register(
+                static state => ((ManualResetEventSlim)state!).Set(),
+                _cancellationRequested);
+
+            await Task.Delay(Timeout.Infinite, ctx.CancellationToken);
+            return Outcome<int>.Ok(ctx.Input);
+        }
+    }
+
+    [Fact]
+    public async Task ParallelSlot_maps_module_thrown_OCE_to_fail_when_engine_token_not_canceled()
+    {
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<SelfCanceledModule, NoArgs, int, int>(
+                moduleTypeId: "oce",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: new SelfCanceledModule())
+            .Build();
+
+        var slotPlans = new PlanInstanceBuilder()
+            .Add(
+                flowId: "f1",
+                slotPlan: ParallelSlotPlan
+                    .Create<int, int>(slotId: "cg", maxConcurrency: 0)
+                    .Call("c1", moduleTypeId: "oce", args: new NoArgs())
+                    .Build())
+            .Build();
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<CallOutcome<int>[]>(
+                flowId: "f1",
+                static async ctx =>
+                {
+                    var outcomes = await ctx.Slot("cg")
+                        .Parallel<int, int>()
+                        .Invoke(0);
+
+                    return Outcome<CallOutcome<int>[]>.Ok(outcomes);
+                })
+            .Build();
+
+        var host = new FlowHost(registry, catalog);
+
+        var flow = new FlowContext(
+            services: new EmptyServiceProvider(),
+            cancellationToken: CancellationToken.None,
+            deadline: DateTimeOffset.UtcNow.AddSeconds(10),
+            timeProvider: TimeProvider.System,
+            slotPlans);
+
+        var outcome = await host.ExecuteAsync<CallOutcome<int>[]>("f1", flow);
+
+        Assert.True(outcome.IsOk);
+        Assert.Equal(OutcomeKind.Fail, outcome.Value[0].Outcome.Kind);
+        Assert.Equal("E_UNEXPECTED_CANCELLATION", outcome.Value[0].Outcome.Code);
+    }
+
+    [Fact]
+    public async Task PipelineSlot_maps_module_thrown_OCE_to_fail_when_engine_token_not_canceled()
+    {
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<SelfCanceledModule, NoArgs, int, int>(
+                moduleTypeId: "oce",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: new SelfCanceledModule())
+            .Build();
+
+        var slotPlans = new PlanInstanceBuilder()
+            .Add(
+                flowId: "f1",
+                slotPlan: PipelineSlotPlan
+                    .Create<int>(slotId: "p", maxConcurrency: 0)
+                    .Step<NoArgs, int>("s1", moduleTypeId: "oce", args: new NoArgs())
+                    .Build())
+            .Build();
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<int>(
+                flowId: "f1",
+                static ctx => ctx.Slot("p")
+                    .Pipeline<int, int>()
+                    .Invoke(0))
+            .Build();
+
+        var host = new FlowHost(registry, catalog);
+
+        var flow = new FlowContext(
+            services: new EmptyServiceProvider(),
+            cancellationToken: CancellationToken.None,
+            deadline: DateTimeOffset.UtcNow.AddSeconds(10),
+            timeProvider: TimeProvider.System,
+            slotPlans);
+
+        var outcome = await host.ExecuteAsync<int>("f1", flow);
+
+        Assert.Equal(OutcomeKind.Fail, outcome.Kind);
+        Assert.Equal("E_UNEXPECTED_CANCELLATION", outcome.Code);
+    }
+
+    [Fact]
+    public async Task ParallelSlot_maps_module_thrown_OCE_to_canceled_when_flow_token_is_canceled()
+    {
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<ThrowIfCanceledModule, NoArgs, int, int>(
+                moduleTypeId: "throw_if_canceled",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: new ThrowIfCanceledModule())
+            .Build();
+
+        var slotPlans = new PlanInstanceBuilder()
+            .Add(
+                flowId: "f1",
+                slotPlan: ParallelSlotPlan
+                    .Create<int, int>(slotId: "cg", maxConcurrency: 0)
+                    .Call("c1", moduleTypeId: "throw_if_canceled", args: new NoArgs())
+                    .Build())
+            .Build();
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<CallOutcome<int>[]>(
+                flowId: "f1",
+                static async ctx =>
+                {
+                    var outcomes = await ctx.Slot("cg")
+                        .Parallel<int, int>()
+                        .Invoke(0);
+
+                    return Outcome<CallOutcome<int>[]>.Ok(outcomes);
+                })
+            .Build();
+
+        var host = new FlowHost(registry, catalog);
+
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        var flow = new FlowContext(
+            services: new EmptyServiceProvider(),
+            cancellationToken: cts.Token,
+            deadline: DateTimeOffset.UtcNow.AddSeconds(10),
+            timeProvider: TimeProvider.System,
+            slotPlans);
+
+        var outcome = await host.ExecuteAsync<CallOutcome<int>[]>("f1", flow);
+
+        Assert.True(outcome.IsOk);
+        Assert.Equal(OutcomeKind.Canceled, outcome.Value[0].Outcome.Kind);
+    }
+
+    [Fact]
+    public async Task PipelineSlot_maps_module_thrown_OCE_to_canceled_when_flow_token_is_canceled()
+    {
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<ThrowIfCanceledModule, NoArgs, int, int>(
+                moduleTypeId: "throw_if_canceled",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: new ThrowIfCanceledModule())
+            .Build();
+
+        var slotPlans = new PlanInstanceBuilder()
+            .Add(
+                flowId: "f1",
+                slotPlan: PipelineSlotPlan
+                    .Create<int>(slotId: "p", maxConcurrency: 0)
+                    .Step<NoArgs, int>("s1", moduleTypeId: "throw_if_canceled", args: new NoArgs())
+                    .Build())
+            .Build();
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<int>(
+                flowId: "f1",
+                static ctx => ctx.Slot("p")
+                    .Pipeline<int, int>()
+                    .Invoke(0))
+            .Build();
+
+        var host = new FlowHost(registry, catalog);
+
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        var flow = new FlowContext(
+            services: new EmptyServiceProvider(),
+            cancellationToken: cts.Token,
+            deadline: DateTimeOffset.UtcNow.AddSeconds(10),
+            timeProvider: TimeProvider.System,
+            slotPlans);
+
+        var outcome = await host.ExecuteAsync<int>("f1", flow);
+
+        Assert.Equal(OutcomeKind.Canceled, outcome.Kind);
+    }
+
+    [Fact]
+    public async Task ParallelSlot_timeout_requests_best_effort_attempt_cancellation()
+    {
+        var module = new HangUntilCanceledModule();
+
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<HangUntilCanceledModule, NoArgs, int, int>(
+                moduleTypeId: "hang",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module)
+            .Build();
+
+        var slotPlans = new PlanInstanceBuilder()
+            .Add(
+                flowId: "f1",
+                slotPlan: ParallelSlotPlan
+                    .Create<int, int>(slotId: "cg", maxConcurrency: 0)
+                    .Call(
+                        "c1",
+                        moduleTypeId: "hang",
+                        args: new NoArgs(),
+                        enabled: true,
+                        policy: new CallPolicy(timeoutMs: 10, gate: default, bulkhead: default, memo: default))
+                    .Build())
+            .Build();
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<CallOutcome<int>[]>(
+                flowId: "f1",
+                static async ctx =>
+                {
+                    var outcomes = await ctx.Slot("cg")
+                        .Parallel<int, int>()
+                        .Invoke(0);
+
+                    return Outcome<CallOutcome<int>[]>.Ok(outcomes);
+                })
+            .Build();
+
+        var host = new FlowHost(registry, catalog);
+
+        var flow = new FlowContext(
+            services: new EmptyServiceProvider(),
+            cancellationToken: CancellationToken.None,
+            deadline: DateTimeOffset.UtcNow.AddSeconds(10),
+            timeProvider: TimeProvider.System,
+            slotPlans);
+
+        var outcome = await host.ExecuteAsync<CallOutcome<int>[]>("f1", flow);
+
+        Assert.True(outcome.IsOk);
+        Assert.Equal(OutcomeKind.Timeout, outcome.Value[0].Outcome.Kind);
+        Assert.Equal("timeout", outcome.Value[0].Outcome.Code);
+
+        Assert.True(module.WaitForCancellation(TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
+    public async Task PipelineSlot_timeout_requests_best_effort_attempt_cancellation()
+    {
+        var module = new HangUntilCanceledModule();
+
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<HangUntilCanceledModule, NoArgs, int, int>(
+                moduleTypeId: "hang",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module)
+            .Build();
+
+        var slotPlans = new PlanInstanceBuilder()
+            .Add(
+                flowId: "f1",
+                slotPlan: PipelineSlotPlan
+                    .Create<int>(slotId: "p", maxConcurrency: 0)
+                    .Step<NoArgs, int>(
+                        "s1",
+                        moduleTypeId: "hang",
+                        args: new NoArgs(),
+                        policy: new CallPolicy(timeoutMs: 10, gate: default, bulkhead: default, memo: default))
+                    .Build())
+            .Build();
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<int>(
+                flowId: "f1",
+                static ctx => ctx.Slot("p")
+                    .Pipeline<int, int>()
+                    .Invoke(0))
+            .Build();
+
+        var host = new FlowHost(registry, catalog);
+
+        var flow = new FlowContext(
+            services: new EmptyServiceProvider(),
+            cancellationToken: CancellationToken.None,
+            deadline: DateTimeOffset.UtcNow.AddSeconds(10),
+            timeProvider: TimeProvider.System,
+            slotPlans);
+
+        var outcome = await host.ExecuteAsync<int>("f1", flow);
+
+        Assert.Equal(OutcomeKind.Timeout, outcome.Kind);
+        Assert.Equal("timeout", outcome.Code);
+
+        Assert.True(module.WaitForCancellation(TimeSpan.FromSeconds(5)));
+    }
+}

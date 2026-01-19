@@ -94,27 +94,87 @@ public readonly struct CallBuilderWithArgs<TArgs>
     {
         var entry = _modules.Get<TArgs, T, T>(_moduleTypeId);
 
-        var ctx = new ModuleContext<TArgs, T>(
-            callId: _callId,
-            moduleTypeId: _moduleTypeId,
-            args: _args,
-            input,
-            _flow);
+        var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(_flow.CancellationToken);
 
-        return entry.ExecuteAsync(ctx);
+        try
+        {
+            var ctx = new ModuleContext<TArgs, T>(
+                callId: _callId,
+                moduleTypeId: _moduleTypeId,
+                args: _args,
+                input,
+                _flow,
+                attemptCts.Token);
+
+            var task = entry.ExecuteAsync(ctx);
+            if (task.IsCompletedSuccessfully)
+            {
+                attemptCts.Dispose();
+                return new ValueTask<Outcome<T>>(task.Result);
+            }
+
+            return AwaitAndDisposeAsync(task, attemptCts);
+        }
+        catch
+        {
+            attemptCts.Dispose();
+            throw;
+        }
+
+        static async ValueTask<Outcome<T>> AwaitAndDisposeAsync(ValueTask<Outcome<T>> task, CancellationTokenSource attemptCts)
+        {
+            try
+            {
+                return await task.ConfigureAwait(false);
+            }
+            finally
+            {
+                attemptCts.Dispose();
+            }
+        }
     }
 
     public ValueTask<Outcome<TOut>> Invoke<TIn, TOut>(TIn input)
     {
         var entry = _modules.Get<TArgs, TIn, TOut>(_moduleTypeId);
 
-        var ctx = new ModuleContext<TArgs, TIn>(
-            callId: _callId,
-            moduleTypeId: _moduleTypeId,
-            args: _args,
-            input,
-            _flow);
+        var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(_flow.CancellationToken);
 
-        return entry.ExecuteAsync(ctx);
+        try
+        {
+            var ctx = new ModuleContext<TArgs, TIn>(
+                callId: _callId,
+                moduleTypeId: _moduleTypeId,
+                args: _args,
+                input,
+                _flow,
+                attemptCts.Token);
+
+            var task = entry.ExecuteAsync(ctx);
+            if (task.IsCompletedSuccessfully)
+            {
+                attemptCts.Dispose();
+                return new ValueTask<Outcome<TOut>>(task.Result);
+            }
+
+            return AwaitAndDisposeAsync(task, attemptCts);
+        }
+        catch
+        {
+            attemptCts.Dispose();
+            throw;
+        }
+
+        static async ValueTask<Outcome<TOut>> AwaitAndDisposeAsync(ValueTask<Outcome<TOut>> task, CancellationTokenSource attemptCts)
+        {
+            try
+            {
+                return await task.ConfigureAwait(false);
+            }
+            finally
+            {
+                attemptCts.Dispose();
+            }
+        }
     }
 }
