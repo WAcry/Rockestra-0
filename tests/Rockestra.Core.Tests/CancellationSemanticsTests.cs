@@ -26,15 +26,22 @@ public sealed class CancellationSemanticsTests
 
     private sealed class HangUntilCanceledModule : IModule<NoArgs, int, int>
     {
-        private readonly ManualResetEventSlim _cancellationRequested = new(initialState: false);
+        private CancellationToken _token;
 
-        public bool WaitForCancellation(TimeSpan timeout) => _cancellationRequested.Wait(timeout);
+        public bool WaitForCancellation(TimeSpan timeout)
+        {
+            var token = _token;
+            if (!token.CanBeCanceled)
+            {
+                return false;
+            }
+
+            return SpinWait.SpinUntil(() => token.IsCancellationRequested, timeout);
+        }
 
         public async ValueTask<Outcome<int>> ExecuteAsync(ModuleContext<NoArgs, int> ctx)
         {
-            using var _ = ctx.CancellationToken.Register(
-                static state => ((ManualResetEventSlim)state!).Set(),
-                _cancellationRequested);
+            _token = ctx.CancellationToken;
 
             await Task.Delay(Timeout.Infinite, ctx.CancellationToken);
             return Outcome<int>.Ok(ctx.Input);

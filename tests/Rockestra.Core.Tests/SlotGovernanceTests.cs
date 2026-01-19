@@ -654,6 +654,132 @@ public sealed class SlotGovernanceTests
     }
 
     [Fact]
+    public async Task PipelineSlot_memo_singleflight_executes_once_when_concurrent_same_key()
+    {
+        var mod = new DelayModule();
+
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<DelayModule, DelayArgs, int, int>(
+                moduleTypeId: "delay",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: mod)
+            .Build();
+
+        var memo = new MemoPolicy(key: "k1", singleflight: true);
+        var policy = new CallPolicy(timeoutMs: 0, gate: default, bulkhead: default, memo);
+
+        var slotPlans = new PlanInstanceBuilder()
+            .Add(
+                flowId: "f1",
+                slotPlan: PipelineSlotPlan
+                    .Create<int>(slotId: "p1", maxConcurrency: 0)
+                    .Step("s1", moduleTypeId: "delay", args: new DelayArgs(DelayMs: 100), policy: policy)
+                    .Build())
+            .Add(
+                flowId: "f1",
+                slotPlan: PipelineSlotPlan
+                    .Create<int>(slotId: "p2", maxConcurrency: 0)
+                    .Step("s1", moduleTypeId: "delay", args: new DelayArgs(DelayMs: 100), policy: policy)
+                    .Build())
+            .Build();
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<OutcomeKind[]>(
+                flowId: "f1",
+                declaredSlotIds: ["p1", "p2"],
+                async ctx =>
+                {
+                    var t1 = ctx.Slot("p1").Pipeline<int, int>().Invoke(0).AsTask();
+                    var t2 = ctx.Slot("p2").Pipeline<int, int>().Invoke(0).AsTask();
+
+                    var outcomes = await Task.WhenAll(t1, t2);
+                    var r3 = await ctx.Slot("p1").Pipeline<int, int>().Invoke(0);
+
+                    return Outcome<OutcomeKind[]>.Ok([outcomes[0].Kind, outcomes[1].Kind, r3.Kind]);
+                })
+            .Build();
+
+        var host = new FlowHost(registry, catalog);
+
+        var flow = new FlowContext(
+            services: new EmptyServiceProvider(),
+            cancellationToken: CancellationToken.None,
+            deadline: DateTimeOffset.UtcNow.AddSeconds(10),
+            timeProvider: TimeProvider.System,
+            slotPlans);
+
+        var outcome = await host.ExecuteAsync<OutcomeKind[]>("f1", flow);
+
+        Assert.True(outcome.IsOk);
+        Assert.Equal([OutcomeKind.Ok, OutcomeKind.Ok, OutcomeKind.Ok], outcome.Value);
+        Assert.Equal(1, mod.Executions);
+    }
+
+    [Fact]
+    public async Task PipelineSlot_memo_singleflight_false_does_not_coalesce_but_reuses_completed_outcome()
+    {
+        var mod = new DelayModule();
+
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<DelayModule, DelayArgs, int, int>(
+                moduleTypeId: "delay",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: mod)
+            .Build();
+
+        var memo = new MemoPolicy(key: "k1", singleflight: false);
+        var policy = new CallPolicy(timeoutMs: 0, gate: default, bulkhead: default, memo);
+
+        var slotPlans = new PlanInstanceBuilder()
+            .Add(
+                flowId: "f1",
+                slotPlan: PipelineSlotPlan
+                    .Create<int>(slotId: "p1", maxConcurrency: 0)
+                    .Step("s1", moduleTypeId: "delay", args: new DelayArgs(DelayMs: 100), policy: policy)
+                    .Build())
+            .Add(
+                flowId: "f1",
+                slotPlan: PipelineSlotPlan
+                    .Create<int>(slotId: "p2", maxConcurrency: 0)
+                    .Step("s1", moduleTypeId: "delay", args: new DelayArgs(DelayMs: 100), policy: policy)
+                    .Build())
+            .Build();
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<OutcomeKind[]>(
+                flowId: "f1",
+                declaredSlotIds: ["p1", "p2"],
+                async ctx =>
+                {
+                    var t1 = ctx.Slot("p1").Pipeline<int, int>().Invoke(0).AsTask();
+                    var t2 = ctx.Slot("p2").Pipeline<int, int>().Invoke(0).AsTask();
+
+                    var outcomes = await Task.WhenAll(t1, t2);
+                    var r3 = await ctx.Slot("p1").Pipeline<int, int>().Invoke(0);
+
+                    return Outcome<OutcomeKind[]>.Ok([outcomes[0].Kind, outcomes[1].Kind, r3.Kind]);
+                })
+            .Build();
+
+        var host = new FlowHost(registry, catalog);
+
+        var flow = new FlowContext(
+            services: new EmptyServiceProvider(),
+            cancellationToken: CancellationToken.None,
+            deadline: DateTimeOffset.UtcNow.AddSeconds(10),
+            timeProvider: TimeProvider.System,
+            slotPlans);
+
+        var outcome = await host.ExecuteAsync<OutcomeKind[]>("f1", flow);
+
+        Assert.True(outcome.IsOk);
+        Assert.Equal([OutcomeKind.Ok, OutcomeKind.Ok, OutcomeKind.Ok], outcome.Value);
+        Assert.Equal(2, mod.Executions);
+    }
+
+    [Fact]
     public async Task PipelineSlot_is_rejected_when_shared_limit_key_bulkhead_is_full()
     {
         var mod = new DelayModule();
@@ -845,6 +971,67 @@ public sealed class SlotGovernanceTests
         Assert.Equal("nope", outcome.Value[0].Outcome.Code);
         Assert.Equal("nope", outcome.Value[1].Outcome.Code);
         Assert.Equal(1, mod.Executions);
+    }
+
+    [Fact]
+    public async Task ParallelSlot_memo_singleflight_false_does_not_coalesce_but_reuses_completed_outcome()
+    {
+        var mod = new DelayModule();
+
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<DelayModule, DelayArgs, int, int>(
+                moduleTypeId: "delay",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: mod)
+            .Build();
+
+        var memo = new MemoPolicy(key: "k1", singleflight: false);
+        var policy = new CallPolicy(timeoutMs: 0, gate: default, bulkhead: default, memo);
+
+        var slotPlans = new PlanInstanceBuilder()
+            .Add(
+                flowId: "f1",
+                slotPlan: ParallelSlotPlan
+                    .Create<int, int>(slotId: "cg", maxConcurrency: 0)
+                    .Call("c1", moduleTypeId: "delay", args: new DelayArgs(DelayMs: 100), enabled: true, policy: policy)
+                    .Call("c2", moduleTypeId: "delay", args: new DelayArgs(DelayMs: 100), enabled: true, policy: policy)
+                    .Build())
+            .Build();
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<OutcomeKind[]>(
+                flowId: "f1",
+                declaredSlotIds: ["cg"],
+                async ctx =>
+                {
+                    var r1 = await ctx.Slot("cg").Parallel<int, int>().Invoke(0);
+                    var r2 = await ctx.Slot("cg").Parallel<int, int>().Invoke(0);
+
+                    return Outcome<OutcomeKind[]>.Ok(
+                    [
+                        r1[0].Outcome.Kind,
+                        r1[1].Outcome.Kind,
+                        r2[0].Outcome.Kind,
+                        r2[1].Outcome.Kind,
+                    ]);
+                })
+            .Build();
+
+        var host = new FlowHost(registry, catalog);
+
+        var flow = new FlowContext(
+            services: new EmptyServiceProvider(),
+            cancellationToken: CancellationToken.None,
+            deadline: DateTimeOffset.UtcNow.AddSeconds(10),
+            timeProvider: TimeProvider.System,
+            slotPlans);
+
+        var outcome = await host.ExecuteAsync<OutcomeKind[]>("f1", flow);
+
+        Assert.True(outcome.IsOk);
+        Assert.Equal([OutcomeKind.Ok, OutcomeKind.Ok, OutcomeKind.Ok, OutcomeKind.Ok], outcome.Value);
+        Assert.Equal(2, mod.Executions);
     }
 
     [Fact]

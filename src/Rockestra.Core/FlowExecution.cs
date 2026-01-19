@@ -107,6 +107,45 @@ internal sealed class MemoStore
         return false;
     }
 
+    public bool TryGetCompletedTask<T>(string key, out Task<Outcome<T>> task)
+    {
+        if (!TryGetTask<T>(key, out task))
+        {
+            task = null!;
+            return false;
+        }
+
+        if (task.IsCompletedSuccessfully)
+        {
+            return true;
+        }
+
+        task = null!;
+        return false;
+    }
+
+    public void TryAddCompleted<T>(string key, Outcome<T> outcome)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(key);
+
+        lock (_gate)
+        {
+            _entries ??= new Dictionary<string, object>(StringComparer.Ordinal);
+
+            if (_entries.TryGetValue(key, out var boxed))
+            {
+                if (boxed is Task<Outcome<T>>)
+                {
+                    return;
+                }
+
+                throw new InvalidOperationException($"Memo key '{key}' is already associated with a different type.");
+            }
+
+            _entries.Add(key, Task.FromResult(outcome));
+        }
+    }
+
     public TaskCompletionSource<Outcome<T>>? GetOrAddSingleflight<T>(string key, out Task<Outcome<T>> task, out bool isLeader)
     {
         ArgumentException.ThrowIfNullOrEmpty(key);

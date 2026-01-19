@@ -116,69 +116,84 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                 continue;
             }
 
-            if (policy.Memo.IsEnabled && policy.Memo.Singleflight)
-            {
-                var memoKey = policy.Memo.Key ?? string.Empty;
-
-                if (_exec.Memo.TryGetTask<TOut>(memoKey, out var memoTask))
-                {
-                    var memoStartTimestamp = time.GetTimestamp();
-                    var memoOutcomeTask = new ValueTask<Outcome<TOut>>(memoTask);
-
-                    if (memoOutcomeTask.IsCompletedSuccessfully)
-                    {
-                        results[i] = new CallOutcome<TOut>(
-                            call.CallId,
-                            call.ModuleTypeId,
-                            latencyMs: (int)time.GetElapsedTime(memoStartTimestamp).TotalMilliseconds,
-                            memoOutcomeTask.Result);
-                        continue;
-                    }
-
-                    pending ??= new ValueTask[calls.Length];
-                    pending[pendingCount++] = AwaitAndSetAsync(
-                        results,
-                        index: i,
-                        call.CallId,
-                        call.ModuleTypeId,
-                        memoStartTimestamp,
-                        memoOutcomeTask,
-                        time);
-                    continue;
-                }
-            }
+            var memoKey = (string?)null;
+            var storeCompletedMemo = false;
 
             TaskCompletionSource<Outcome<TOut>>? memoTcs = null;
-            if (policy.Memo.IsEnabled && policy.Memo.Singleflight)
+            if (policy.Memo.IsEnabled)
             {
-                var memoKey = policy.Memo.Key ?? string.Empty;
-                memoTcs = _exec.Memo.GetOrAddSingleflight<TOut>(memoKey, out var memoTask, out var isLeader);
+                memoKey = policy.Memo.Key ?? string.Empty;
 
-                if (!isLeader)
+                if (policy.Memo.Singleflight)
                 {
-                    var memoStartTimestamp = time.GetTimestamp();
-                    var memoOutcomeTask = new ValueTask<Outcome<TOut>>(memoTask);
-
-                    if (memoOutcomeTask.IsCompletedSuccessfully)
+                    if (_exec.Memo.TryGetTask<TOut>(memoKey, out var memoTask))
                     {
-                        results[i] = new CallOutcome<TOut>(
+                        var memoStartTimestamp = time.GetTimestamp();
+                        var memoOutcomeTask = new ValueTask<Outcome<TOut>>(memoTask);
+
+                        if (memoOutcomeTask.IsCompletedSuccessfully)
+                        {
+                            results[i] = new CallOutcome<TOut>(
+                                call.CallId,
+                                call.ModuleTypeId,
+                                latencyMs: (int)time.GetElapsedTime(memoStartTimestamp).TotalMilliseconds,
+                                memoOutcomeTask.Result);
+                            continue;
+                        }
+
+                        pending ??= new ValueTask[calls.Length];
+                        pending[pendingCount++] = AwaitAndSetAsync(
+                            results,
+                            index: i,
                             call.CallId,
                             call.ModuleTypeId,
-                            latencyMs: (int)time.GetElapsedTime(memoStartTimestamp).TotalMilliseconds,
-                            memoOutcomeTask.Result);
+                            memoStartTimestamp,
+                            memoOutcomeTask,
+                            time);
                         continue;
                     }
 
-                    pending ??= new ValueTask[calls.Length];
-                    pending[pendingCount++] = AwaitAndSetAsync(
-                        results,
-                        index: i,
+                    memoTcs = _exec.Memo.GetOrAddSingleflight<TOut>(memoKey, out memoTask, out var isLeader);
+                    if (!isLeader)
+                    {
+                        var memoStartTimestamp = time.GetTimestamp();
+                        var memoOutcomeTask = new ValueTask<Outcome<TOut>>(memoTask);
+
+                        if (memoOutcomeTask.IsCompletedSuccessfully)
+                        {
+                            results[i] = new CallOutcome<TOut>(
+                                call.CallId,
+                                call.ModuleTypeId,
+                                latencyMs: (int)time.GetElapsedTime(memoStartTimestamp).TotalMilliseconds,
+                                memoOutcomeTask.Result);
+                            continue;
+                        }
+
+                        pending ??= new ValueTask[calls.Length];
+                        pending[pendingCount++] = AwaitAndSetAsync(
+                            results,
+                            index: i,
+                            call.CallId,
+                            call.ModuleTypeId,
+                            memoStartTimestamp,
+                            memoOutcomeTask,
+                            time);
+                        continue;
+                    }
+                }
+                else if (_exec.Memo.TryGetCompletedTask<TOut>(memoKey, out var memoTask))
+                {
+                    var memoStartTimestamp = time.GetTimestamp();
+                    results[i] = new CallOutcome<TOut>(
                         call.CallId,
                         call.ModuleTypeId,
-                        memoStartTimestamp,
-                        memoOutcomeTask,
-                        time);
+                        latencyMs: (int)time.GetElapsedTime(memoStartTimestamp).TotalMilliseconds,
+                        memoTask.Result);
                     continue;
+                }
+                else
+                {
+                    storeCompletedMemo = true;
                 }
             }
 
@@ -232,12 +247,22 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             if (outcomeTask.IsCompletedSuccessfully)
             {
                 var outcome = outcomeTask.Result;
+                if (storeCompletedMemo)
+                {
+                    _exec.Memo.TryAddCompleted(memoKey!, outcome);
+                }
+
                 results[i] = new CallOutcome<TOut>(
                     call.CallId,
                     call.ModuleTypeId,
                     latencyMs: (int)time.GetElapsedTime(startTimestamp).TotalMilliseconds,
                     outcome);
                 continue;
+            }
+
+            if (storeCompletedMemo)
+            {
+                outcomeTask = StoreCompletedMemoAsync(outcomeTask, _exec.Memo, memoKey!);
             }
 
             pending ??= new ValueTask[calls.Length];
@@ -416,6 +441,13 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
         {
             var outcome = await task.ConfigureAwait(false);
             memoTcs.TrySetResult(outcome);
+            return outcome;
+        }
+
+        static async ValueTask<Outcome<TOut>> StoreCompletedMemoAsync(ValueTask<Outcome<TOut>> task, MemoStore store, string key)
+        {
+            var outcome = await task.ConfigureAwait(false);
+            store.TryAddCompleted(key, outcome);
             return outcome;
         }
     }

@@ -286,22 +286,40 @@ public static class PipelineSlotPlan
             return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Skipped("deadline_exceeded"));
         }
 
-        if (policy.Memo.IsEnabled && policy.Memo.Singleflight)
+        if (policy.Memo.IsEnabled)
         {
             var memoKey = policy.Memo.Key ?? string.Empty;
 
-            if (exec.Memo.TryGetTask<TOut>(memoKey, out var memoTask))
+            if (policy.Memo.Singleflight)
             {
-                return new ValueTask<Outcome<TOut>>(memoTask);
+                if (exec.Memo.TryGetTask<TOut>(memoKey, out var memoTask))
+                {
+                    return new ValueTask<Outcome<TOut>>(memoTask);
+                }
+
+                var memoTcs = exec.Memo.GetOrAddSingleflight<TOut>(memoKey, out memoTask, out var isLeader);
+                if (!isLeader)
+                {
+                    return new ValueTask<Outcome<TOut>>(memoTask);
+                }
+
+                return ExecuteAndSetMemoAsync(memoTcs!, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, input, flow, modules, exec, remainingMs);
             }
 
-            var memoTcs = exec.Memo.GetOrAddSingleflight<TOut>(memoKey, out memoTask, out var isLeader);
-            if (!isLeader)
+            if (exec.Memo.TryGetCompletedTask<TOut>(memoKey, out var completedTask))
             {
-                return new ValueTask<Outcome<TOut>>(memoTask);
+                return new ValueTask<Outcome<TOut>>(completedTask);
             }
 
-            return ExecuteAndSetMemoAsync(memoTcs!, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, input, flow, modules, exec, remainingMs);
+            var outcomeTask = ExecuteCoreAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, input, flow, modules, exec, remainingMs);
+            if (outcomeTask.IsCompletedSuccessfully)
+            {
+                var outcome = outcomeTask.Result;
+                exec.Memo.TryAddCompleted(memoKey, outcome);
+                return new ValueTask<Outcome<TOut>>(outcome);
+            }
+
+            return ExecuteAndStoreCompletedMemoAsync(outcomeTask, exec.Memo, memoKey);
         }
 
         return ExecuteCoreAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, input, flow, modules, exec, remainingMs);
@@ -325,6 +343,16 @@ public static class PipelineSlotPlan
         var outcome = await ExecuteCoreAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, input, flow, modules, exec, remainingMs)
             .ConfigureAwait(false);
         memoTcs.TrySetResult(outcome);
+        return outcome;
+    }
+
+    private static async ValueTask<Outcome<TOut>> ExecuteAndStoreCompletedMemoAsync<TOut>(
+        ValueTask<Outcome<TOut>> task,
+        MemoStore store,
+        string memoKey)
+    {
+        var outcome = await task.ConfigureAwait(false);
+        store.TryAddCompleted(memoKey, outcome);
         return outcome;
     }
 
