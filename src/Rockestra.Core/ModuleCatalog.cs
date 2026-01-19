@@ -32,6 +32,20 @@ public sealed class ModuleCatalog
         return true;
     }
 
+    public bool TryGetSignature(string moduleTypeId, out ModuleSignature signature)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(moduleTypeId);
+
+        if (!_registrations.TryGetValue(moduleTypeId, out var registration))
+        {
+            signature = default;
+            return false;
+        }
+
+        signature = registration.SignatureTypes;
+        return true;
+    }
+
     public ModuleCatalogEntry<TArgs, TIn, TOut> Get<TArgs, TIn, TOut>(string moduleTypeId)
     {
         ArgumentException.ThrowIfNullOrEmpty(moduleTypeId);
@@ -54,22 +68,27 @@ public sealed class ModuleCatalog
     {
         ModuleMetadata Metadata { get; }
         string Signature { get; }
+        ModuleSignature SignatureTypes { get; }
     }
 
     internal sealed class ModuleRegistration<TArgs, TIn, TOut> : IModuleRegistration
     {
         private readonly ModuleExecutor<TArgs, TIn, TOut> _executor;
+        private readonly ModuleSignature _signatureTypes;
 
         public ModuleRegistration(ModuleMetadata metadata, ModuleExecutor<TArgs, TIn, TOut> executor)
         {
             Metadata = metadata;
             _executor = executor;
             Signature = $"IModule<{typeof(TArgs).Name},{typeof(TIn).Name},{typeof(TOut).Name}>";
+            _signatureTypes = new ModuleSignature(typeof(TArgs), typeof(TIn), typeof(TOut));
         }
 
         public ModuleMetadata Metadata { get; }
 
         public string Signature { get; }
+
+        public ModuleSignature SignatureTypes => _signatureTypes;
 
         public ModuleCatalogEntry<TArgs, TIn, TOut> Entry => new(Metadata, _executor);
     }

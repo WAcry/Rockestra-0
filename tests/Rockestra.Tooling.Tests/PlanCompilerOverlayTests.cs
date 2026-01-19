@@ -1,0 +1,319 @@
+using Rockestra.Core;
+
+namespace Rockestra.Tooling.Tests;
+
+public sealed class PlanCompilerOverlayTests
+{
+    private sealed class EmptyServiceProvider : IServiceProvider
+    {
+        public object? GetService(Type serviceType) => null;
+    }
+
+    private sealed record AddArgs
+    {
+        public int Delta { get; init; }
+    }
+
+    private sealed class AddModule : IModule<AddArgs, int, int>
+    {
+        public int Executions;
+
+        public ValueTask<Outcome<int>> ExecuteAsync(ModuleContext<AddArgs, int> ctx)
+        {
+            Executions++;
+            return new ValueTask<Outcome<int>>(Outcome<int>.Ok(ctx.Input + ctx.Args.Delta));
+        }
+    }
+
+    private sealed record ParseArgs
+    {
+        public int Add { get; init; }
+    }
+
+    private sealed class ParseModule : IModule<ParseArgs, string, int>
+    {
+        public int Executions;
+
+        public ValueTask<Outcome<int>> ExecuteAsync(ModuleContext<ParseArgs, string> ctx)
+        {
+            Executions++;
+            return int.TryParse(ctx.Input, out var value)
+                ? new ValueTask<Outcome<int>>(Outcome<int>.Ok(value + ctx.Args.Add))
+                : new ValueTask<Outcome<int>>(Outcome<int>.Fail("bad_input"));
+        }
+    }
+
+    private sealed record ToStringArgs
+    {
+        public string Prefix { get; init; } = string.Empty;
+    }
+
+    private sealed class ToStringModule : IModule<ToStringArgs, int, string>
+    {
+        public int Executions;
+
+        public ValueTask<Outcome<string>> ExecuteAsync(ModuleContext<ToStringArgs, int> ctx)
+        {
+            Executions++;
+            return new ValueTask<Outcome<string>>(Outcome<string>.Ok(ctx.Args.Prefix + ctx.Input));
+        }
+    }
+
+    [Fact]
+    public async Task Compile_applies_overlays_to_parallel_slot_preserving_base_order_and_appending_added_calls()
+    {
+        var add1 = new AddModule();
+        var add2 = new AddModule();
+
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<AddModule, AddArgs, int, int>(
+                moduleTypeId: "add_1",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: add1)
+            .AddSingleton<AddModule, AddArgs, int, int>(
+                moduleTypeId: "add_2",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: add2)
+            .Build();
+
+        var bundle = ArtifactBundleJson.Parse("""
+        {
+          "base": {
+            "format_version": 1,
+            "artifact_id": "a1",
+            "flows": {
+              "f1": {
+                "slots": {
+                  "cg": {
+                    "calls": [
+                      { "call_id": "c1", "use": "add_1", "enabled": true, "args": { "delta": 1 } },
+                      { "call_id": "c2", "use": "add_2", "enabled": true, "args": { "delta": 2 } }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "overlays": [
+            {
+              "layer": "emergency",
+              "overlay_id": "o1",
+              "selector": { "env": "prod" },
+              "flows": {
+                "f1": {
+                  "slots": {
+                    "cg": {
+                      "call_overrides": {
+                        "c1": { "enabled": false },
+                        "c3": { "use": "add_2", "enabled": true, "args": { "delta": 100 } },
+                        "c0": { "use": "add_1", "enabled": true, "args": { "delta": 7 } }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+        """);
+
+        var compile = PlanCompiler.Compile(bundle, catalog);
+        Assert.False(compile.HasErrors);
+        var plan = compile.Plan ?? throw new InvalidOperationException("Expected plan.");
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<CallOutcome<int>[]>(
+                flowId: "f1",
+                async ctx =>
+                {
+                    var outcomes = await ctx.Slot("cg")
+                        .Parallel<int, int>()
+                        .Invoke(10);
+
+                    return Outcome<CallOutcome<int>[]>.Ok(outcomes);
+                })
+            .Build();
+
+        var host = new FlowHost(registry, catalog);
+
+        var flow = new FlowContext(
+            services: new EmptyServiceProvider(),
+            cancellationToken: CancellationToken.None,
+            deadline: new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero),
+            timeProvider: TimeProvider.System,
+            slotPlans: plan);
+
+        var outcome = await host.ExecuteAsync<CallOutcome<int>[]>("f1", flow);
+
+        Assert.True(outcome.IsOk);
+
+        var results = outcome.Value;
+        Assert.Equal(4, results.Length);
+        Assert.Equal(["c1", "c2", "c0", "c3"], results.Select(static x => x.CallId).ToArray());
+
+        Assert.Equal(OutcomeKind.Skipped, results[0].Outcome.Kind);
+        Assert.Equal(12, results[1].Outcome.Value);
+        Assert.Equal(17, results[2].Outcome.Value);
+        Assert.Equal(110, results[3].Outcome.Value);
+
+        Assert.Equal(1, add1.Executions);
+        Assert.Equal(2, add2.Executions);
+    }
+
+    [Fact]
+    public async Task Compile_applies_overlays_to_pipeline_steps()
+    {
+        var parse = new ParseModule();
+        var add = new AddModule();
+        var toString = new ToStringModule();
+
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<ParseModule, ParseArgs, string, int>(
+                moduleTypeId: "parse",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: parse)
+            .AddSingleton<AddModule, AddArgs, int, int>(
+                moduleTypeId: "add",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: add)
+            .AddSingleton<ToStringModule, ToStringArgs, int, string>(
+                moduleTypeId: "to_string",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: toString)
+            .Build();
+
+        var bundle = ArtifactBundleJson.Parse("""
+        {
+          "base": {
+            "format_version": 1,
+            "artifact_id": "a1",
+            "flows": {
+              "f1": {
+                "slots": {
+                  "pipe": {
+                    "steps": [
+                      { "step_id": "parse", "use": "parse", "enabled": true, "args": { "add": 0 } },
+                      { "step_id": "add", "use": "add", "enabled": true, "args": { "delta": 1 } },
+                      { "step_id": "to_string", "use": "to_string", "enabled": true, "args": { "prefix": "v=" } }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "overlays": [
+            {
+              "layer": "experiment",
+              "overlay_id": "o1",
+              "flows": {
+                "f1": {
+                  "slots": {
+                    "pipe": {
+                      "step_overrides": {
+                        "add": { "args": { "delta": 10 } }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+        """);
+
+        var compile = PlanCompiler.Compile(bundle, catalog);
+        Assert.False(compile.HasErrors);
+        var plan = compile.Plan ?? throw new InvalidOperationException("Expected plan.");
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<string>(
+                flowId: "f1",
+                async ctx =>
+                {
+                    var outcome = await ctx.Slot("pipe")
+                        .Pipeline<string, string>()
+                        .Invoke("41");
+
+                    return outcome;
+                })
+            .Build();
+
+        var host = new FlowHost(registry, catalog);
+
+        var flow = new FlowContext(
+            services: new EmptyServiceProvider(),
+            cancellationToken: CancellationToken.None,
+            deadline: new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero),
+            timeProvider: TimeProvider.System,
+            slotPlans: plan);
+
+        var outcome = await host.ExecuteAsync<string>("f1", flow);
+
+        Assert.True(outcome.IsOk);
+        Assert.Equal("v=51", outcome.Value);
+
+        Assert.Equal(1, parse.Executions);
+        Assert.Equal(1, add.Executions);
+        Assert.Equal(1, toString.Executions);
+    }
+
+    [Fact]
+    public void Compile_rejects_pipeline_overlays_that_add_new_steps()
+    {
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<ParseModule, ParseArgs, string, int>(
+                moduleTypeId: "parse",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: new ParseModule())
+            .Build();
+
+        var bundle = ArtifactBundleJson.Parse("""
+        {
+          "base": {
+            "format_version": 1,
+            "artifact_id": "a1",
+            "flows": {
+              "f1": {
+                "slots": {
+                  "pipe": {
+                    "steps": [
+                      { "step_id": "parse", "use": "parse", "enabled": true, "args": { "add": 0 } }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "overlays": [
+            {
+              "layer": "experiment",
+              "overlay_id": "o1",
+              "flows": {
+                "f1": {
+                  "slots": {
+                    "pipe": {
+                      "step_overrides": {
+                        "missing_step": { "enabled": true }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+        """);
+
+        var result = PlanCompiler.Compile(bundle, catalog);
+
+        Assert.True(result.HasErrors);
+        Assert.Contains(result.Diagnostics, d => d is { Severity: PlanDiagnosticSeverity.Error, Code: "RK4301" });
+    }
+}
+
