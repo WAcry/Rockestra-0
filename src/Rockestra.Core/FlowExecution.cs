@@ -14,6 +14,9 @@ internal sealed class BulkheadStore
 {
     private readonly Lock _gate = new();
     private Dictionary<string, BulkheadLimiter>? _limiters;
+    private int _getOrAddCallCount;
+
+    public int GetOrAddCallCount => Volatile.Read(ref _getOrAddCallCount);
 
     public BulkheadLimiter GetOrAdd(string key, int maxConcurrency)
     {
@@ -26,6 +29,7 @@ internal sealed class BulkheadStore
 
         lock (_gate)
         {
+            _getOrAddCallCount++;
             _limiters ??= new Dictionary<string, BulkheadLimiter>(StringComparer.Ordinal);
 
             if (_limiters.TryGetValue(key, out var existing))

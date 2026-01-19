@@ -79,6 +79,13 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
         var pendingCount = 0;
         var time = _flow.TimeProvider;
         var attrs = FlowAttributesProvider.Get(_flow);
+        BulkheadStore? bulkheads = null;
+        BulkheadLimiter? slotBulkheadLimiter = null;
+        string? slotBulkheadKey = null;
+
+        string? firstLimitKey = null;
+        BulkheadLimiter? firstLimitBulkheadLimiter = null;
+        Dictionary<string, BulkheadLimiter>? limitKeyToLimiter = null;
 
         for (var i = 0; i < calls.Length; i++)
         {
@@ -201,8 +208,13 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             BulkheadLimiter? limitBulkhead = null;
             if (plan.MaxConcurrency > 0)
             {
-                slotBulkhead = _exec.Bulkheads.GetOrAdd($"slot:{_slotId}", plan.MaxConcurrency);
-                if (!slotBulkhead.TryAcquire())
+                bulkheads ??= _exec.Bulkheads;
+
+                slotBulkheadLimiter ??= bulkheads.GetOrAdd(
+                    slotBulkheadKey ??= string.Concat("slot:", _slotId),
+                    plan.MaxConcurrency);
+
+                if (!slotBulkheadLimiter.TryAcquire())
                 {
                     var rejected = Outcome<TOut>.Rejected("bulkhead_rejected");
                     memoTcs?.TrySetResult(rejected);
@@ -215,11 +227,41 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                     continue;
                 }
 
+                slotBulkhead = slotBulkheadLimiter;
+
                 var limitKey = policy.Bulkhead.LimitKey;
                 if (limitKey is not null)
                 {
-                    limitBulkhead = _exec.Bulkheads.GetOrAdd($"limit:{limitKey}", plan.MaxConcurrency);
-                    if (!limitBulkhead.TryAcquire())
+                    BulkheadLimiter limitBulkheadLimiter;
+                    if (firstLimitKey is not null &&
+                        string.Equals(firstLimitKey, limitKey, StringComparison.Ordinal))
+                    {
+                        limitBulkheadLimiter = firstLimitBulkheadLimiter!;
+                    }
+                    else if (limitKeyToLimiter is not null &&
+                             limitKeyToLimiter.TryGetValue(limitKey, out var limiter))
+                    {
+                        limitBulkheadLimiter = limiter;
+                    }
+                    else
+                    {
+                        limitBulkheadLimiter = bulkheads.GetOrAdd(string.Concat("limit:", limitKey), plan.MaxConcurrency);
+                        if (firstLimitKey is null)
+                        {
+                            firstLimitKey = limitKey;
+                            firstLimitBulkheadLimiter = limitBulkheadLimiter;
+                        }
+                        else
+                        {
+                            limitKeyToLimiter ??= new Dictionary<string, BulkheadLimiter>(StringComparer.Ordinal)
+                            {
+                                { firstLimitKey, firstLimitBulkheadLimiter! },
+                            };
+                            limitKeyToLimiter.Add(limitKey, limitBulkheadLimiter);
+                        }
+                    }
+
+                    if (!limitBulkheadLimiter.TryAcquire())
                     {
                         slotBulkhead.Release();
 
@@ -233,6 +275,8 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                             rejected);
                         continue;
                     }
+
+                    limitBulkhead = limitBulkheadLimiter;
                 }
             }
 
