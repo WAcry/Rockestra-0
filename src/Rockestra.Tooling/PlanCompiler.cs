@@ -1,4 +1,6 @@
 using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Rockestra.Core;
 
@@ -46,8 +48,70 @@ public static class PlanCompiler
     private const string CodePipelineDisabledTypeChangingStep = "RK4203";
     private const string CodePipelineUnknownStepOverride = "RK4301";
 
-    private static readonly JsonSerializerOptions s_argsJsonOptions = new(JsonSerializerDefaults.Web);
+    private static readonly JsonSerializerOptions s_argsJsonOptions = CreateArgsJsonOptions();
     private static readonly JsonElement s_emptyArgs = CreateEmptyArgs();
+
+    private static JsonSerializerOptions CreateArgsJsonOptions()
+    {
+        // Important: ConfigDsl emits snake_case JSON (e.g. "timeout_ms"). Args binding must use the same policy.
+        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web)
+        {
+            PropertyNamingPolicy = SnakeCaseLowerNamingPolicy.Instance,
+        };
+
+        return options;
+    }
+
+    private sealed class SnakeCaseLowerNamingPolicy : JsonNamingPolicy
+    {
+        public static readonly SnakeCaseLowerNamingPolicy Instance = new();
+
+        public override string ConvertName(string name) => ToSnakeCaseLower(name);
+
+        private static string ToSnakeCaseLower(string name)
+        {
+            ArgumentNullException.ThrowIfNull(name);
+
+            if (name.Length == 0)
+            {
+                return string.Empty;
+            }
+
+            var sb = new StringBuilder(name.Length + Math.Min(2, name.Length / 2));
+
+            for (var i = 0; i < name.Length; i++)
+            {
+                var c = name[i];
+
+                if (c == '_')
+                {
+                    sb.Append('_');
+                    continue;
+                }
+
+                if (!char.IsUpper(c))
+                {
+                    sb.Append(c);
+                    continue;
+                }
+
+                if (i > 0 && sb[^1] != '_')
+                {
+                    var prev = name[i - 1];
+                    var nextIsLower = i + 1 < name.Length && char.IsLower(name[i + 1]);
+
+                    if (char.IsLower(prev) || nextIsLower)
+                    {
+                        sb.Append('_');
+                    }
+                }
+
+                sb.Append(char.ToLowerInvariant(c));
+            }
+
+            return sb.ToString();
+        }
+    }
 
     private static JsonElement CreateEmptyArgs()
     {
@@ -55,10 +119,12 @@ public static class PlanCompiler
         return doc.RootElement.Clone();
     }
 
-    public static PlanCompilationResult Compile(ArtifactBundle bundle, ModuleCatalog catalog)
+    public static PlanCompilationResult Compile(ArtifactBundle bundle, ModuleCatalog catalog, string? blueprintVersion = null)
     {
         ArgumentNullException.ThrowIfNull(bundle);
         ArgumentNullException.ThrowIfNull(catalog);
+
+        var resolvedBlueprintVersion = ResolveBlueprintVersion(blueprintVersion);
 
         var diagnostics = new List<PlanDiagnostic>();
 
@@ -100,7 +166,45 @@ public static class PlanCompiler
             return new PlanCompilationResult(plan: null, diagnostics);
         }
 
-        return new PlanCompilationResult(builder.Build(), diagnostics);
+        var artifactHash = ArtifactBundleJson.ComputeCanonicalSha256Hex(bundle);
+        var engineVersion = ToolingInfo.Version;
+        var planId = ComputePlanId(resolvedBlueprintVersion, artifactHash, engineVersion);
+        var metadata = new PlanMetadata(
+            planId,
+            artifactHash,
+            resolvedBlueprintVersion,
+            engineVersion,
+            artifactId: baseArtifact.ArtifactId);
+
+        return new PlanCompilationResult(builder.Build(metadata), diagnostics);
+    }
+
+    private static string ResolveBlueprintVersion(string? blueprintVersion)
+    {
+        if (blueprintVersion is null)
+        {
+            var entryAssembly = Assembly.GetEntryAssembly();
+            var version = entryAssembly?
+                .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?
+                .InformationalVersion;
+
+            return string.IsNullOrEmpty(version) ? "unknown" : version;
+        }
+
+        if (blueprintVersion.Length == 0)
+        {
+            throw new ArgumentException("Blueprint version must not be empty.", nameof(blueprintVersion));
+        }
+
+        return blueprintVersion;
+    }
+
+    private static string ComputePlanId(string blueprintVersion, string artifactHash, string engineVersion)
+    {
+        var data = Encoding.UTF8.GetBytes(
+            $"blueprint_version:{blueprintVersion}\nartifact_hash:{artifactHash}\nengine_version:{engineVersion}\n");
+        var hash = SHA256.HashData(data);
+        return Convert.ToHexString(hash);
     }
 
     private static ISlotPlan? CompileSlot(

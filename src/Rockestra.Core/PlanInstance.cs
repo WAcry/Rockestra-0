@@ -9,13 +9,17 @@ public sealed class PlanInstance : ISlotPlanProvider
 
     private readonly FrozenDictionary<string, FrozenDictionary<string, ISlotPlan>> _plans;
 
-    internal PlanInstance(FrozenDictionary<string, FrozenDictionary<string, ISlotPlan>> plans)
+    internal PlanInstance(PlanMetadata metadata, FrozenDictionary<string, FrozenDictionary<string, ISlotPlan>> plans)
     {
         ArgumentNullException.ThrowIfNull(plans);
+        ValidateMetadata(metadata);
+        Metadata = metadata;
         _plans = plans;
     }
 
-    public static PlanInstance Empty { get; } = new(s_empty);
+    public static PlanInstance Empty { get; } = new(PlanMetadata.Empty, s_empty);
+
+    public PlanMetadata Metadata { get; }
 
     public ISlotPlan Get(string flowId, string slotId)
     {
@@ -28,6 +32,34 @@ public sealed class PlanInstance : ISlotPlanProvider
         }
 
         return plan;
+    }
+
+    private static void ValidateMetadata(PlanMetadata metadata)
+    {
+        ArgumentNullException.ThrowIfNull(metadata.PlanId, $"{nameof(metadata)}.{nameof(PlanMetadata.PlanId)}");
+        ArgumentNullException.ThrowIfNull(metadata.ArtifactHash, $"{nameof(metadata)}.{nameof(PlanMetadata.ArtifactHash)}");
+        ArgumentNullException.ThrowIfNull(metadata.BlueprintVersion, $"{nameof(metadata)}.{nameof(PlanMetadata.BlueprintVersion)}");
+        ArgumentNullException.ThrowIfNull(metadata.EngineVersion, $"{nameof(metadata)}.{nameof(PlanMetadata.EngineVersion)}");
+
+        if (metadata.PlanId.Length == 0)
+        {
+            throw new ArgumentException("PlanId must not be empty.", $"{nameof(metadata)}.{nameof(PlanMetadata.PlanId)}");
+        }
+
+        if (metadata.ArtifactHash.Length == 0)
+        {
+            throw new ArgumentException("ArtifactHash must not be empty.", $"{nameof(metadata)}.{nameof(PlanMetadata.ArtifactHash)}");
+        }
+
+        if (metadata.BlueprintVersion.Length == 0)
+        {
+            throw new ArgumentException("BlueprintVersion must not be empty.", $"{nameof(metadata)}.{nameof(PlanMetadata.BlueprintVersion)}");
+        }
+
+        if (metadata.EngineVersion.Length == 0)
+        {
+            throw new ArgumentException("EngineVersion must not be empty.", $"{nameof(metadata)}.{nameof(PlanMetadata.EngineVersion)}");
+        }
     }
 }
 
@@ -58,6 +90,9 @@ public sealed class PlanInstanceBuilder
     }
 
     public PlanInstance Build()
+        => Build(PlanMetadata.Empty);
+
+    public PlanInstance Build(PlanMetadata metadata)
     {
         var plans = _plans ?? throw new InvalidOperationException("This builder has already been built.");
         _plans = null;
@@ -67,6 +102,6 @@ public sealed class PlanInstanceBuilder
             static kvp => kvp.Value.ToFrozenDictionary(StringComparer.Ordinal),
             StringComparer.Ordinal);
 
-        return new PlanInstance(frozen);
+        return new PlanInstance(metadata, frozen);
     }
 }

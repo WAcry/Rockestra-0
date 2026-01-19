@@ -86,7 +86,7 @@ public sealed class PipelineSlotTests
                 module: toString)
             .Build();
 
-        var slotPlans = new SlotPlanProviderBuilder()
+        var slotPlans = new PlanInstanceBuilder()
             .Add(
                 flowId: "f1",
                 slotPlan: PipelineSlotPlan
@@ -154,7 +154,7 @@ public sealed class PipelineSlotTests
                 module: toString)
             .Build();
 
-        var slotPlans = new SlotPlanProviderBuilder()
+        var slotPlans = new PlanInstanceBuilder()
             .Add(
                 flowId: "f1",
                 slotPlan: PipelineSlotPlan

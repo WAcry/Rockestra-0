@@ -39,7 +39,7 @@ public sealed class ParallelSlotTests
                 module: add2)
             .Build();
 
-        var slotPlans = new SlotPlanProviderBuilder()
+        var slotPlans = new PlanInstanceBuilder()
             .Add(
                 flowId: "f1",
                 slotPlan: ParallelSlotPlan
@@ -98,4 +98,3 @@ public sealed class ParallelSlotTests
         Assert.Equal(1, add2.Executions);
     }
 }
-
