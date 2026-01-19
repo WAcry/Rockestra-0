@@ -44,6 +44,7 @@ public static class PlanCompiler
     private const string CodeMissingModuleTypeId = "RK4005";
     private const string CodeUnknownFlowId = "RK4006";
     private const string CodeUnknownSlotId = "RK4007";
+    private const string CodeUnsupportedOverlaySelector = "RK4008";
     private const string CodeParallelSignatureMismatch = "RK4101";
     private const string CodeParallelEmptyCalls = "RK4102";
     private const string CodePipelineTypeMismatch = "RK4201";
@@ -149,6 +150,7 @@ public static class PlanCompiler
         }
 
         ValidateRegistryReferences(bundle, registry, diagnostics);
+        ValidateUnsupportedOverlaySelectors(bundle, diagnostics);
 
         var builder = new PlanInstanceBuilder();
         var overlays = bundle.Overlays;
@@ -204,6 +206,33 @@ public static class PlanCompiler
             artifactId: baseArtifact.ArtifactId);
 
         return new PlanCompilationResult(builder.Build(metadata), diagnostics);
+    }
+
+    private static void ValidateUnsupportedOverlaySelectors(ArtifactBundle bundle, List<PlanDiagnostic> diagnostics)
+    {
+        var overlays = bundle.Overlays;
+        if (overlays is null)
+        {
+            return;
+        }
+
+        for (var i = 0; i < overlays.Count; i++)
+        {
+            var selector = overlays[i].Selector;
+            if (selector is null)
+            {
+                continue;
+            }
+
+            var overlayId = overlays[i].OverlayId;
+            var overlayIdLabel = string.IsNullOrEmpty(overlayId) ? "unknown" : overlayId;
+
+            diagnostics.Add(new PlanDiagnostic(
+                Severity: PlanDiagnosticSeverity.Error,
+                Code: CodeUnsupportedOverlaySelector,
+                Message: $"overlay.selector is not supported yet. overlay_id='{overlayIdLabel}'.",
+                Path: $"$.overlays[{i}].selector"));
+        }
     }
 
     private static void ValidateRegistryReferences(

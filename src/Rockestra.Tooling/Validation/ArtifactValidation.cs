@@ -32,6 +32,7 @@ public static class ArtifactValidator
     private const string CodeMissingField = "RK1001";
     private const string CodeUnknownField = "RK1002";
     private const string CodeIllegalSlotShape = "RK1101";
+    private const string CodeUnsupportedOverlaySelector = "RK1201";
     private const string CodeUnknownFlowId = "RK2001";
     private const string CodeUnknownSlotId = "RK2002";
     private const string CodeUnknownModuleTypeId = "RK2003";
@@ -266,6 +267,14 @@ public static class ArtifactValidator
             ValidateId(diagnostics, $"{overlayPath}.overlay_id", overlay.OverlayId);
             ValidateRequiredString(diagnostics, $"{overlayPath}.layer", overlay.Layer, "layer");
             ValidateRequiredString(diagnostics, $"{overlayPath}.overlay_id", overlay.OverlayId, "overlay_id");
+
+            if (overlay.Selector is not null)
+            {
+                diagnostics.Add(Error(
+                    CodeUnsupportedOverlaySelector,
+                    $"{overlayPath}.selector",
+                    "overlay.selector is not supported yet. Remove it until selector semantics are implemented."));
+            }
 
             if (overlay.Flows is null)
             {

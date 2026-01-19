@@ -101,6 +101,134 @@ public sealed class ValidateCommandTests
         }
     }
 
+    [Fact]
+    public void Validate_output_is_overlay_order_insensitive()
+    {
+        var bundlePath1 = WriteTempJson("""
+        {
+          "base": {
+            "format_version": 1,
+            "artifact_id": "a1",
+            "flows": {
+              "f1": {
+                "slots": {
+                  "cg": {
+                    "calls": [
+                      { "call_id": "c1", "use": "add", "enabled": true }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "overlays": [
+            {
+              "layer": "emergency",
+              "overlay_id": "o2",
+              "selector": { "env": "prod" },
+              "flows": {
+                "f1": {
+                  "slots": {
+                    "cg": {
+                      "call_overrides": {
+                        "c1": { "enabled": false }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "layer": "experiment",
+              "overlay_id": "o1",
+              "selector": { "variant": "treatment" },
+              "flows": {
+                "f1": {
+                  "slots": {
+                    "cg": {
+                      "call_overrides": {
+                        "c1": { "enabled": false }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+        """);
+
+        var bundlePath2 = WriteTempJson("""
+        {
+          "base": {
+            "format_version": 1,
+            "artifact_id": "a1",
+            "flows": {
+              "f1": {
+                "slots": {
+                  "cg": {
+                    "calls": [
+                      { "call_id": "c1", "use": "add", "enabled": true }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "overlays": [
+            {
+              "layer": "experiment",
+              "overlay_id": "o1",
+              "selector": { "variant": "treatment" },
+              "flows": {
+                "f1": {
+                  "slots": {
+                    "cg": {
+                      "call_overrides": {
+                        "c1": { "enabled": false }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "layer": "emergency",
+              "overlay_id": "o2",
+              "selector": { "env": "prod" },
+              "flows": {
+                "f1": {
+                  "slots": {
+                    "cg": {
+                      "call_overrides": {
+                        "c1": { "enabled": false }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+        """);
+
+        try
+        {
+            var (exitCode1, stderr1) = Run("validate", bundlePath1);
+            var (exitCode2, stderr2) = Run("validate", bundlePath2);
+
+            Assert.Equal(1, exitCode1);
+            Assert.Equal(1, exitCode2);
+            Assert.Equal(stderr1, stderr2);
+            Assert.Contains("RK1201", stderr1);
+        }
+        finally
+        {
+            TryDelete(bundlePath1);
+            TryDelete(bundlePath2);
+        }
+    }
+
     private static (int ExitCode, string Stderr) Run(params string[] args)
     {
         lock (s_consoleLock)

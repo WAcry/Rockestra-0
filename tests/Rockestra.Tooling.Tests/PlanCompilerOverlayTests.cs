@@ -100,7 +100,6 @@ public sealed class PlanCompilerOverlayTests
             {
               "layer": "emergency",
               "overlay_id": "o1",
-              "selector": { "env": "prod" },
               "flows": {
                 "f1": {
                   "slots": {
@@ -323,5 +322,379 @@ public sealed class PlanCompilerOverlayTests
 
         Assert.True(result.HasErrors);
         Assert.Contains(result.Diagnostics, d => d is { Severity: PlanDiagnosticSeverity.Error, Code: "RK4301" });
+    }
+
+    [Fact]
+    public async Task Compile_applies_overlays_in_canonical_order_for_parallel_slots()
+    {
+        var add = new AddModule();
+
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<AddModule, AddArgs, int, int>(
+                moduleTypeId: "add",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: add)
+            .Build();
+
+        var jsonCanonical = """
+        {
+          "base": {
+            "format_version": 1,
+            "artifact_id": "a1",
+            "flows": {
+              "f1": {
+                "slots": {
+                  "cg": {
+                    "calls": [
+                      { "call_id": "c1", "use": "add", "enabled": true, "args": { "delta": 1 } }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "overlays": [
+            {
+              "layer": "qos",
+              "priority": 10,
+              "overlay_id": "disable_then_enable__1",
+              "flows": {
+                "f1": {
+                  "slots": {
+                    "cg": {
+                      "call_overrides": {
+                        "c1": { "enabled": false }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "layer": "qos",
+              "priority": 20,
+              "overlay_id": "disable_then_enable__2",
+              "flows": {
+                "f1": {
+                  "slots": {
+                    "cg": {
+                      "call_overrides": {
+                        "c1": { "enabled": true, "args": { "delta": 10 } }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+        """;
+
+        var jsonReversed = """
+        {
+          "base": {
+            "format_version": 1,
+            "artifact_id": "a1",
+            "flows": {
+              "f1": {
+                "slots": {
+                  "cg": {
+                    "calls": [
+                      { "call_id": "c1", "use": "add", "enabled": true, "args": { "delta": 1 } }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "overlays": [
+            {
+              "layer": "qos",
+              "priority": 20,
+              "overlay_id": "disable_then_enable__2",
+              "flows": {
+                "f1": {
+                  "slots": {
+                    "cg": {
+                      "call_overrides": {
+                        "c1": { "enabled": true, "args": { "delta": 10 } }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "layer": "qos",
+              "priority": 10,
+              "overlay_id": "disable_then_enable__1",
+              "flows": {
+                "f1": {
+                  "slots": {
+                    "cg": {
+                      "call_overrides": {
+                        "c1": { "enabled": false }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+        """;
+
+        var bundle1 = ArtifactBundleJson.Parse(jsonCanonical);
+        var bundle2 = ArtifactBundleJson.Parse(jsonReversed);
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<CallOutcome<int>[]>(
+                flowId: "f1",
+                declaredSlotIds: ["cg"],
+                async ctx =>
+                {
+                    var outcomes = await ctx.Slot("cg")
+                        .Parallel<int, int>()
+                        .Invoke(5);
+
+                    return Outcome<CallOutcome<int>[]>.Ok(outcomes);
+                })
+            .Build();
+
+        var compile1 = PlanCompiler.Compile(bundle1, registry, catalog, blueprintVersion: "bp");
+        Assert.False(compile1.HasErrors);
+        var plan1 = compile1.Plan ?? throw new InvalidOperationException("Expected plan.");
+
+        var compile2 = PlanCompiler.Compile(bundle2, registry, catalog, blueprintVersion: "bp");
+        Assert.False(compile2.HasErrors);
+        var plan2 = compile2.Plan ?? throw new InvalidOperationException("Expected plan.");
+
+        Assert.Equal(plan1.Metadata.PlanId, plan2.Metadata.PlanId);
+
+        var host = new FlowHost(registry, catalog);
+
+        var outcome1 = await host.ExecuteAsync<CallOutcome<int>[]>(
+            "f1",
+            new FlowContext(
+                services: new EmptyServiceProvider(),
+                cancellationToken: CancellationToken.None,
+                deadline: new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero),
+                timeProvider: TimeProvider.System,
+                slotPlans: plan1));
+
+        var outcome2 = await host.ExecuteAsync<CallOutcome<int>[]>(
+            "f1",
+            new FlowContext(
+                services: new EmptyServiceProvider(),
+                cancellationToken: CancellationToken.None,
+                deadline: new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero),
+                timeProvider: TimeProvider.System,
+                slotPlans: plan2));
+
+        Assert.True(outcome1.IsOk);
+        Assert.True(outcome2.IsOk);
+
+        Assert.Single(outcome1.Value);
+        Assert.Single(outcome2.Value);
+
+        Assert.Equal("c1", outcome1.Value[0].CallId);
+        Assert.Equal("c1", outcome2.Value[0].CallId);
+        Assert.Equal(OutcomeKind.Ok, outcome1.Value[0].Outcome.Kind);
+        Assert.Equal(OutcomeKind.Ok, outcome2.Value[0].Outcome.Kind);
+        Assert.Equal(15, outcome1.Value[0].Outcome.Value);
+        Assert.Equal(15, outcome2.Value[0].Outcome.Value);
+
+        Assert.Equal(2, add.Executions);
+    }
+
+    [Fact]
+    public async Task Compile_applies_overlays_in_canonical_order_for_pipeline_slots()
+    {
+        var parse = new ParseModule();
+        var add = new AddModule();
+        var toString = new ToStringModule();
+
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<ParseModule, ParseArgs, string, int>(
+                moduleTypeId: "parse",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: parse)
+            .AddSingleton<AddModule, AddArgs, int, int>(
+                moduleTypeId: "add",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: add)
+            .AddSingleton<ToStringModule, ToStringArgs, int, string>(
+                moduleTypeId: "to_string",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: toString)
+            .Build();
+
+        var jsonCanonical = """
+        {
+          "base": {
+            "format_version": 1,
+            "artifact_id": "a1",
+            "flows": {
+              "f1": {
+                "slots": {
+                  "pipe": {
+                    "steps": [
+                      { "step_id": "parse", "use": "parse", "enabled": true, "args": { "add": 0 } },
+                      { "step_id": "add", "use": "add", "enabled": true, "args": { "delta": 1 } },
+                      { "step_id": "to_string", "use": "to_string", "enabled": true, "args": { "prefix": "v=" } }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "overlays": [
+            {
+              "layer": "experiment",
+              "overlay_id": "experiment_then_emergency__1",
+              "flows": {
+                "f1": {
+                  "slots": {
+                    "pipe": {
+                      "step_overrides": {
+                        "add": { "args": { "delta": 10 } }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "layer": "emergency",
+              "overlay_id": "experiment_then_emergency__2",
+              "flows": {
+                "f1": {
+                  "slots": {
+                    "pipe": {
+                      "step_overrides": {
+                        "add": { "args": { "delta": 100 } }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+        """;
+
+        var jsonReversed = """
+        {
+          "base": {
+            "format_version": 1,
+            "artifact_id": "a1",
+            "flows": {
+              "f1": {
+                "slots": {
+                  "pipe": {
+                    "steps": [
+                      { "step_id": "parse", "use": "parse", "enabled": true, "args": { "add": 0 } },
+                      { "step_id": "add", "use": "add", "enabled": true, "args": { "delta": 1 } },
+                      { "step_id": "to_string", "use": "to_string", "enabled": true, "args": { "prefix": "v=" } }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "overlays": [
+            {
+              "layer": "emergency",
+              "overlay_id": "experiment_then_emergency__2",
+              "flows": {
+                "f1": {
+                  "slots": {
+                    "pipe": {
+                      "step_overrides": {
+                        "add": { "args": { "delta": 100 } }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "layer": "experiment",
+              "overlay_id": "experiment_then_emergency__1",
+              "flows": {
+                "f1": {
+                  "slots": {
+                    "pipe": {
+                      "step_overrides": {
+                        "add": { "args": { "delta": 10 } }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+        """;
+
+        var bundle1 = ArtifactBundleJson.Parse(jsonCanonical);
+        var bundle2 = ArtifactBundleJson.Parse(jsonReversed);
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<string>(
+                flowId: "f1",
+                declaredSlotIds: ["pipe"],
+                async ctx =>
+                {
+                    var outcome = await ctx.Slot("pipe")
+                        .Pipeline<string, string>()
+                        .Invoke("41");
+
+                    return outcome;
+                })
+            .Build();
+
+        var compile1 = PlanCompiler.Compile(bundle1, registry, catalog, blueprintVersion: "bp");
+        Assert.False(compile1.HasErrors);
+        var plan1 = compile1.Plan ?? throw new InvalidOperationException("Expected plan.");
+
+        var compile2 = PlanCompiler.Compile(bundle2, registry, catalog, blueprintVersion: "bp");
+        Assert.False(compile2.HasErrors);
+        var plan2 = compile2.Plan ?? throw new InvalidOperationException("Expected plan.");
+
+        Assert.Equal(plan1.Metadata.PlanId, plan2.Metadata.PlanId);
+
+        var host = new FlowHost(registry, catalog);
+
+        var outcome1 = await host.ExecuteAsync<string>(
+            "f1",
+            new FlowContext(
+                services: new EmptyServiceProvider(),
+                cancellationToken: CancellationToken.None,
+                deadline: new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero),
+                timeProvider: TimeProvider.System,
+                slotPlans: plan1));
+
+        var outcome2 = await host.ExecuteAsync<string>(
+            "f1",
+            new FlowContext(
+                services: new EmptyServiceProvider(),
+                cancellationToken: CancellationToken.None,
+                deadline: new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero),
+                timeProvider: TimeProvider.System,
+                slotPlans: plan2));
+
+        Assert.True(outcome1.IsOk);
+        Assert.True(outcome2.IsOk);
+        Assert.Equal("v=141", outcome1.Value);
+        Assert.Equal("v=141", outcome2.Value);
+
+        Assert.Equal(2, parse.Executions);
+        Assert.Equal(2, add.Executions);
+        Assert.Equal(2, toString.Executions);
     }
 }

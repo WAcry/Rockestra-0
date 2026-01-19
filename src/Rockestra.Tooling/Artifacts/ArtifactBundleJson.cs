@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -785,15 +786,109 @@ public static class ArtifactBundleJson
             throw new JsonException("'overlays' must be a JSON array.");
         }
 
-        var overlays = new List<ArtifactOverlay>();
+        var parsed = new List<OverlayWithOriginalIndex>();
         var i = 0;
         foreach (var item in element.EnumerateArray())
         {
-            overlays.Add(ParseOverlay(item, $"{path}[{i}]", unknownFields) ?? new ArtifactOverlay(null, null, null, null, null, null, null, null));
+            parsed.Add(new OverlayWithOriginalIndex(
+                Overlay: ParseOverlay(item, $"{path}[{i}]", unknownFields) ?? new ArtifactOverlay(null, null, null, null, null, null, null, null),
+                OriginalIndex: i));
             i++;
         }
 
+        if (parsed.Count <= 1)
+        {
+            return parsed.Count == 0 ? Array.Empty<ArtifactOverlay>() : [parsed[0].Overlay];
+        }
+
+        parsed.Sort(static (a, b) =>
+        {
+            var c = GetLayerOrder(a.Overlay.Layer).CompareTo(GetLayerOrder(b.Overlay.Layer));
+            if (c != 0)
+            {
+                return c;
+            }
+
+            c = (a.Overlay.Priority ?? 0).CompareTo(b.Overlay.Priority ?? 0);
+            if (c != 0)
+            {
+                return c;
+            }
+
+            c = StringComparer.Ordinal.Compare(a.Overlay.OverlayId ?? string.Empty, b.Overlay.OverlayId ?? string.Empty);
+            if (c != 0)
+            {
+                return c;
+            }
+
+            // Ensure deterministic ordering for duplicates (equivalent to stable sort).
+            return a.OriginalIndex.CompareTo(b.OriginalIndex);
+        });
+
+        var newIndexByOriginalIndex = new int[parsed.Count];
+        var overlays = new List<ArtifactOverlay>(parsed.Count);
+
+        for (var newIndex = 0; newIndex < parsed.Count; newIndex++)
+        {
+            overlays.Add(parsed[newIndex].Overlay);
+            newIndexByOriginalIndex[parsed[newIndex].OriginalIndex] = newIndex;
+        }
+
+        RewriteUnknownOverlayArrayIndices(path, newIndexByOriginalIndex, unknownFields);
+
         return overlays;
+    }
+
+    private readonly record struct OverlayWithOriginalIndex(ArtifactOverlay Overlay, int OriginalIndex);
+
+    private static void RewriteUnknownOverlayArrayIndices(
+        string overlaysPath,
+        IReadOnlyList<int> newIndexByOriginalIndex,
+        List<ArtifactUnknownField> unknownFields)
+    {
+        var prefix = overlaysPath + "[";
+
+        for (var i = 0; i < unknownFields.Count; i++)
+        {
+            var field = unknownFields[i];
+
+            if (!field.Path.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var indexStart = prefix.Length;
+            var indexEnd = field.Path.IndexOf(']', indexStart);
+            if (indexEnd < 0)
+            {
+                continue;
+            }
+
+            if (!int.TryParse(
+                    field.Path.AsSpan(indexStart, indexEnd - indexStart),
+                    NumberStyles.None,
+                    CultureInfo.InvariantCulture,
+                    out var originalIndex))
+            {
+                continue;
+            }
+
+            if ((uint)originalIndex >= (uint)newIndexByOriginalIndex.Count)
+            {
+                continue;
+            }
+
+            var newIndex = newIndexByOriginalIndex[originalIndex];
+            if (newIndex == originalIndex)
+            {
+                continue;
+            }
+
+            var suffix = field.Path[(indexEnd + 1)..];
+            unknownFields[i] = new ArtifactUnknownField(
+                Path: $"{overlaysPath}[{newIndex.ToString(CultureInfo.InvariantCulture)}]{suffix}",
+                Name: field.Name);
+        }
     }
 
     private static ArtifactOverlay? ParseOverlay(JsonElement element, string path, List<ArtifactUnknownField> unknownFields)
