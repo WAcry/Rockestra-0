@@ -52,6 +52,8 @@ public sealed class FlowContext
 
     public ISlotPlanProvider SlotPlans { get; }
 
+    public IRockestraSink? Sink { get; init; }
+
     private sealed class EmptySlotPlanProvider : ISlotPlanProvider
     {
         public static readonly EmptySlotPlanProvider Instance = new();

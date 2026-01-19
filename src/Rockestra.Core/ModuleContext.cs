@@ -42,5 +42,6 @@ public readonly struct ModuleContext<TArgs, TIn>
     public DateTimeOffset Deadline => Flow.Deadline;
 
     public TimeProvider TimeProvider => Flow.TimeProvider;
-}
 
+    public IRockestraSink? Sink => Flow.Sink;
+}
