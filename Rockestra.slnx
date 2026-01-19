@@ -12,5 +12,6 @@
   <Folder Name="/tests/">
     <Project Path="tests/Rockestra.Core.Tests/Rockestra.Core.Tests.csproj" />
     <Project Path="tests/Rockestra.SmokeTests/Rockestra.SmokeTests.csproj" />
+    <Project Path="tests/Rockestra.Tooling.Tests/Rockestra.Tooling.Tests.csproj" />
   </Folder>
 </Solution>

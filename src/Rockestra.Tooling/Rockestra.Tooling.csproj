@@ -6,4 +6,8 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
 
+  <ItemGroup>
+    <ProjectReference Include="..\\Rockestra.Core\\Rockestra.Core.csproj" />
+  </ItemGroup>
+
 </Project>

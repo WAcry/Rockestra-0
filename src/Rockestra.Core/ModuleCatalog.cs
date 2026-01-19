@@ -12,6 +12,26 @@ public sealed class ModuleCatalog
         _registrations = registrations;
     }
 
+    public bool Contains(string moduleTypeId)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(moduleTypeId);
+        return _registrations.ContainsKey(moduleTypeId);
+    }
+
+    public bool TryGetMetadata(string moduleTypeId, out ModuleMetadata metadata)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(moduleTypeId);
+
+        if (!_registrations.TryGetValue(moduleTypeId, out var registration))
+        {
+            metadata = default;
+            return false;
+        }
+
+        metadata = registration.Metadata;
+        return true;
+    }
+
     public ModuleCatalogEntry<TArgs, TIn, TOut> Get<TArgs, TIn, TOut>(string moduleTypeId)
     {
         ArgumentException.ThrowIfNullOrEmpty(moduleTypeId);

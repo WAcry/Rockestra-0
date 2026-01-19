@@ -1,0 +1,197 @@
+{
+  "base": {
+    "format_version": 1,
+    "artifact_id": "demo_base_2026_01_18",
+    "flows": {
+      "homefeed": {
+        "slots": {
+          "candidate_filters": {
+            "steps": [
+              {
+                "step_id": "filter_seen",
+                "use": "rec_filter_seen",
+                "enabled": true,
+                "args": {
+                  "max_seen_days": 30
+                }
+              },
+              {
+                "step_id": "filter_quality",
+                "use": "rec_filter_quality",
+                "enabled": true,
+                "args": {
+                  "min_score": 0.2
+                }
+              }
+            ]
+          },
+          "candidate_generators": {
+            "max_concurrency": 8,
+            "default_timeout_ms": 80,
+            "calls": [
+              {
+                "call_id": "cg_trending",
+                "use": "rec_model_based_cg",
+                "enabled": true,
+                "args": {
+                  "model_url": "s3://m/trending",
+                  "top_k": 200
+                },
+                "policies": {
+                  "retry": {
+                    "max_attempts": 2
+                  },
+                  "timeout_ms": 60
+                }
+              },
+              {
+                "call_id": "cg_following",
+                "use": "rec_following_cg",
+                "enabled": true,
+                "args": {
+                  "max_following": 200
+                },
+                "policies": {
+                  "timeout_ms": 50
+                }
+              },
+              {
+                "call_id": "cg_video",
+                "use": "rec_model_based_cg",
+                "enabled": true,
+                "args": {
+                  "model_url": "s3://m/video_v1",
+                  "top_k": 150
+                },
+                "policies": {
+                  "timeout_ms": 70
+                }
+              }
+            ]
+          }
+        }
+      },
+      "search": {
+        "slots": {
+          "search_pipeline": {
+            "steps": [
+              {
+                "step_id": "parse",
+                "use": "search_parse_query",
+                "enabled": true,
+                "args": {
+                  "enable_spell_correction": true
+                }
+              },
+              {
+                "step_id": "recall",
+                "use": "search_recall",
+                "enabled": true,
+                "args": {
+                  "recall_limit": 500
+                },
+                "policies": {
+                  "retry": {
+                    "max_attempts": 2
+                  },
+                  "timeout_ms": 120
+                }
+              },
+              {
+                "step_id": "rank",
+                "use": "search_rank",
+                "enabled": true,
+                "args": {
+                  "model_url": "s3://m/rank_v3"
+                },
+                "policies": {
+                  "hedge": {
+                    "delay_ms": 30,
+                    "max_hedges": 1
+                  },
+                  "timeout_ms": 80
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  "overlays": [
+    {
+      "layer": "experiment",
+      "overlay_id": "exp_homefeed_video_v2",
+      "selector": {
+        "experiment_layer": "homefeed_video",
+        "variant": "treatment"
+      },
+      "flows": {
+        "homefeed": {
+          "slots": {
+            "candidate_generators": {
+              "call_overrides": {
+                "cg_video": {
+                  "enabled": false
+                },
+                "cg_video_v2": {
+                  "use": "rec_model_based_cg",
+                  "enabled": true,
+                  "args": {
+                    "model_url": "s3://m/video_v2",
+                    "top_k": 180
+                  },
+                  "policies": {
+                    "timeout_ms": 70
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "layer": "qos",
+      "overlay_id": "qos_tier3",
+      "selector": {
+        "qos_tier": "tier3"
+      },
+      "flows": {
+        "homefeed": {
+          "slots": {
+            "candidate_generators": {
+              "max_concurrency": 2,
+              "call_overrides": {
+                "cg_video": {
+                  "enabled": false
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "layer": "emergency",
+      "overlay_id": "emergency_disable_video_v2",
+      "ttl_seconds": 3600,
+      "operator": "oncall@rec",
+      "reason": "video model p99 regression",
+      "flows": {
+        "homefeed": {
+          "slots": {
+            "candidate_generators": {
+              "call_overrides": {
+                "cg_video_v2": {
+                  "enabled": false
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}
+
