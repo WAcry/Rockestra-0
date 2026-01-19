@@ -58,9 +58,13 @@ public static class PlanCompiler
     private const string CodeGuardrailsMaxConcurrencyHard = "RK4402";
     private const string CodeGuardrailsMaxTimeoutMsHard = "RK4403";
     private const string CodeGuardrailsModuleNotAllowed = "RK4404";
+    private const string CodeBulkheadLimitKeyRequiresSlotMaxConcurrency = "RK4501";
+    private const string CodeBulkheadLimitKeyConflictingSlotMaxConcurrency = "RK4502";
 
     private static readonly JsonSerializerOptions s_argsJsonOptions = CreateArgsJsonOptions();
     private static readonly JsonElement s_emptyArgs = CreateEmptyArgs();
+
+    private readonly record struct SlotMaxConcurrencyForLimitKey(string SlotId, int MaxConcurrency);
 
     private static JsonSerializerOptions CreateArgsJsonOptions()
     {
@@ -170,6 +174,8 @@ public static class PlanCompiler
                 continue;
             }
 
+            var sharedLimitKeyMaxConcurrencyByKey = new Dictionary<string, SlotMaxConcurrencyForLimitKey>(StringComparer.Ordinal);
+
             IReadOnlySet<string>? declaredSlotIds = null;
             if (!string.IsNullOrEmpty(flowId) && registry.TryGetDeclaredSlotIds(flowId, out var declared))
             {
@@ -190,7 +196,16 @@ public static class PlanCompiler
                 }
 
                 var slot = flow.Slots[slotId];
-                var plan = CompileSlot(flowId, slotId, flow, slot, overlays, catalog, guardrailsProvider, diagnostics);
+                var plan = CompileSlot(
+                    flowId,
+                    slotId,
+                    flow,
+                    slot,
+                    overlays,
+                    catalog,
+                    guardrailsProvider,
+                    sharedLimitKeyMaxConcurrencyByKey,
+                    diagnostics);
                 if (plan is not null)
                 {
                     builder.Add(flowId, plan);
@@ -396,6 +411,7 @@ public static class PlanCompiler
         IReadOnlyList<ArtifactOverlay>? overlays,
         ModuleCatalog catalog,
         ISlotGuardrailsProvider? guardrailsProvider,
+        Dictionary<string, SlotMaxConcurrencyForLimitKey> sharedLimitKeyMaxConcurrencyByKey,
         List<PlanDiagnostic> diagnostics)
     {
         var overlaySlots = GetOverlaySlots(flowId, slotId, overlays);
@@ -434,11 +450,29 @@ public static class PlanCompiler
         if (slot.Calls is not null)
         {
             var effective = ApplyCallOverrides(slot.Calls, overlaySlots);
-            return CompileParallelSlot(flowId, slotId, effective, slotMaxConcurrency, slotDefaultTimeoutMs, catalog, guardrails, diagnostics);
+            return CompileParallelSlot(
+                flowId,
+                slotId,
+                effective,
+                slotMaxConcurrency,
+                slotDefaultTimeoutMs,
+                catalog,
+                guardrails,
+                sharedLimitKeyMaxConcurrencyByKey,
+                diagnostics);
         }
 
         var steps = ApplyStepOverrides(flowId, slotId, slot.Steps!, overlaySlots, diagnostics);
-        return CompilePipelineSlot(flowId, slotId, steps, slotMaxConcurrency, slotDefaultTimeoutMs, catalog, guardrails, diagnostics);
+        return CompilePipelineSlot(
+            flowId,
+            slotId,
+            steps,
+            slotMaxConcurrency,
+            slotDefaultTimeoutMs,
+            catalog,
+            guardrails,
+            sharedLimitKeyMaxConcurrencyByKey,
+            diagnostics);
     }
 
     private static IReadOnlyList<ArtifactOverlaySlot> GetOverlaySlots(
@@ -648,6 +682,7 @@ public static class PlanCompiler
         int slotDefaultTimeoutMs,
         ModuleCatalog catalog,
         SlotGuardrails? guardrails,
+        Dictionary<string, SlotMaxConcurrencyForLimitKey> sharedLimitKeyMaxConcurrencyByKey,
         List<PlanDiagnostic> diagnostics)
     {
         if (calls.Count == 0)
@@ -675,6 +710,7 @@ public static class PlanCompiler
 
         ModuleSignature? baselineSignature = null;
         CallPolicy[]? policies = null;
+        HashSet<string>? limitKeysInSlot = null;
         for (var i = 0; i < calls.Count; i++)
         {
             var call = calls[i];
@@ -746,6 +782,22 @@ public static class PlanCompiler
             if (!policy.HasTimeout && slotDefaultTimeoutMs != 0)
             {
                 policy = policy.WithTimeoutMs(slotDefaultTimeoutMs);
+            }
+
+            var limitKey = policy.Bulkhead.LimitKey;
+            if (limitKey is not null)
+            {
+                if ((limitKeysInSlot ??= new HashSet<string>(StringComparer.Ordinal)).Add(limitKey))
+                {
+                    ValidateBulkheadLimitKeyUsage(
+                        flowId,
+                        slotId,
+                        slotMaxConcurrency,
+                        limitKey,
+                        limitKeyPath: $"{policiesPath}.bulkhead.limit_key",
+                        sharedLimitKeyMaxConcurrencyByKey,
+                        diagnostics);
+                }
             }
 
             var maxTimeoutMsHard = guardrails?.SafetyBudgets?.MaxTimeoutMsHard;
@@ -880,6 +932,7 @@ public static class PlanCompiler
         int slotDefaultTimeoutMs,
         ModuleCatalog catalog,
         SlotGuardrails? guardrails,
+        Dictionary<string, SlotMaxConcurrencyForLimitKey> sharedLimitKeyMaxConcurrencyByKey,
         List<PlanDiagnostic> diagnostics)
     {
         if (steps.Count == 0)
@@ -959,6 +1012,7 @@ public static class PlanCompiler
         var startType = firstSignature.InputType;
         var currentType = startType;
         var policies = new CallPolicy[steps.Count];
+        HashSet<string>? limitKeysInSlot = null;
 
         for (var i = 0; i < steps.Count; i++)
         {
@@ -1041,6 +1095,19 @@ public static class PlanCompiler
             if (!policy.HasTimeout && slotDefaultTimeoutMs != 0)
             {
                 policy = policy.WithTimeoutMs(slotDefaultTimeoutMs);
+            }
+
+            var limitKey = policy.Bulkhead.LimitKey;
+            if (limitKey is not null && (limitKeysInSlot ??= new HashSet<string>(StringComparer.Ordinal)).Add(limitKey))
+            {
+                ValidateBulkheadLimitKeyUsage(
+                    flowId,
+                    slotId,
+                    slotMaxConcurrency,
+                    limitKey,
+                    limitKeyPath: $"{policiesPath}.bulkhead.limit_key",
+                    sharedLimitKeyMaxConcurrencyByKey,
+                    diagnostics);
             }
 
             var maxTimeoutMsHard = guardrails?.SafetyBudgets?.MaxTimeoutMsHard;
@@ -1297,6 +1364,42 @@ public static class PlanCompiler
         }
 
         return current ?? 0;
+    }
+
+    private static void ValidateBulkheadLimitKeyUsage(
+        string flowId,
+        string slotId,
+        int slotMaxConcurrency,
+        string limitKey,
+        string limitKeyPath,
+        Dictionary<string, SlotMaxConcurrencyForLimitKey> sharedLimitKeyMaxConcurrencyByKey,
+        List<PlanDiagnostic> diagnostics)
+    {
+        if (slotMaxConcurrency <= 0)
+        {
+            diagnostics.Add(new PlanDiagnostic(
+                Severity: PlanDiagnosticSeverity.Error,
+                Code: CodeBulkheadLimitKeyRequiresSlotMaxConcurrency,
+                Message: $"bulkhead.limit_key requires the containing slot to set max_concurrency > 0. flow_id='{flowId}', slot_id='{slotId}', limit_key='{limitKey}'.",
+                Path: limitKeyPath));
+            return;
+        }
+
+        if (sharedLimitKeyMaxConcurrencyByKey.TryGetValue(limitKey, out var existing))
+        {
+            if (existing.MaxConcurrency != slotMaxConcurrency)
+            {
+                diagnostics.Add(new PlanDiagnostic(
+                    Severity: PlanDiagnosticSeverity.Error,
+                    Code: CodeBulkheadLimitKeyConflictingSlotMaxConcurrency,
+                    Message: $"bulkhead.limit_key '{limitKey}' is used in multiple slots with conflicting max_concurrency. flow_id='{flowId}', slot_id='{existing.SlotId}' max_concurrency={existing.MaxConcurrency}, slot_id='{slotId}' max_concurrency={slotMaxConcurrency}.",
+                    Path: limitKeyPath));
+            }
+
+            return;
+        }
+
+        sharedLimitKeyMaxConcurrencyByKey.Add(limitKey, new SlotMaxConcurrencyForLimitKey(slotId, slotMaxConcurrency));
     }
 
     private static JsonElement? MergeArgs(JsonElement? baseArgs, JsonElement? overrideArgs)
