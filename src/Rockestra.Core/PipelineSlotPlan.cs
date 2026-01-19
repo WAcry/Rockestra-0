@@ -7,7 +7,8 @@ public static class PipelineSlotPlan
             slotId,
             maxConcurrency,
             stepCount: 0,
-            executor: static (input, _, _, _) => new ValueTask<Outcome<TStart>>(Outcome<TStart>.Ok(input)));
+            executor: static (input, _, _, _) => new ValueTask<Outcome<TStart>>(Outcome<TStart>.Ok(input)),
+            stepsTail: null);
 
     public readonly struct Builder<TStart, TCurrent>
     {
@@ -15,8 +16,14 @@ public static class PipelineSlotPlan
         private readonly int _maxConcurrency;
         private readonly int _stepCount;
         private readonly PipelineExecutor<TStart, TCurrent> _executor;
+        private readonly StepInfoNode? _stepsTail;
 
-        internal Builder(string slotId, int maxConcurrency, int stepCount, PipelineExecutor<TStart, TCurrent> executor)
+        internal Builder(
+            string slotId,
+            int maxConcurrency,
+            int stepCount,
+            PipelineExecutor<TStart, TCurrent> executor,
+            StepInfoNode? stepsTail)
         {
             ArgumentException.ThrowIfNullOrEmpty(slotId);
 
@@ -36,6 +43,7 @@ public static class PipelineSlotPlan
             _maxConcurrency = maxConcurrency;
             _stepCount = stepCount;
             _executor = executor;
+            _stepsTail = stepsTail;
         }
 
         public Builder<TStart, TNext> Step<TArgs, TNext>(string stepId, string moduleTypeId, TArgs args, CallPolicy policy = default)
@@ -48,6 +56,7 @@ public static class PipelineSlotPlan
             var prev = _executor;
             var slotId = _slotId;
             var slotMaxConcurrency = _maxConcurrency;
+            var stepsTail = _stepsTail;
 
             return new Builder<TStart, TNext>(
                 slotId,
@@ -64,7 +73,10 @@ public static class PipelineSlotPlan
                     input,
                     flow,
                     modules,
-                    exec));
+                    exec),
+                new StepInfoNode(
+                    stepsTail,
+                    new PipelineStepInfo(stepId, moduleTypeId, policy, isOptional: false, defaultEnabled: true)));
         }
 
         public Builder<TStart, TCurrent> Step<TArgs>(string stepId, string moduleTypeId, TArgs args, CallPolicy policy = default)
@@ -81,6 +93,7 @@ public static class PipelineSlotPlan
             var prev = _executor;
             var slotId = _slotId;
             var slotMaxConcurrency = _maxConcurrency;
+            var stepsTail = _stepsTail;
 
             return new Builder<TStart, TCurrent>(
                 slotId,
@@ -98,11 +111,55 @@ public static class PipelineSlotPlan
                     input,
                     flow,
                     modules,
-                    exec));
+                    exec),
+                new StepInfoNode(
+                    stepsTail,
+                    new PipelineStepInfo(stepId, moduleTypeId, policy, isOptional: true, defaultEnabled: enabled)));
         }
 
         public PipelineSlotPlan<TStart, TCurrent> Build()
-            => new(_slotId, _stepCount, _executor, _maxConcurrency);
+            => new(_slotId, _executor, _maxConcurrency, BuildSteps());
+
+        private PipelineStepInfo[] BuildSteps()
+        {
+            if (_stepCount == 0)
+            {
+                return Array.Empty<PipelineStepInfo>();
+            }
+
+            var steps = new PipelineStepInfo[_stepCount];
+
+            var node = _stepsTail;
+            for (var i = _stepCount - 1; i >= 0; i--)
+            {
+                if (node is null)
+                {
+                    throw new InvalidOperationException("Step metadata count mismatch.");
+                }
+
+                steps[i] = node.Info;
+                node = node.Prev;
+            }
+
+            if (node is not null)
+            {
+                throw new InvalidOperationException("Step metadata count mismatch.");
+            }
+
+            return steps;
+        }
+    }
+
+    internal sealed class StepInfoNode
+    {
+        public readonly StepInfoNode? Prev;
+        public readonly PipelineStepInfo Info;
+
+        public StepInfoNode(StepInfoNode? prev, PipelineStepInfo info)
+        {
+            Prev = prev;
+            Info = info;
+        }
     }
 
     private static ValueTask<Outcome<TNext>> ExecuteRequiredAsync<TStart, TCurrent, TArgs, TNext>(
@@ -524,19 +581,46 @@ public static class PipelineSlotPlan
     }
 }
 
+public readonly struct PipelineStepInfo
+{
+    private readonly string _stepId;
+    private readonly string _moduleTypeId;
+    private readonly CallPolicy _policy;
+    private readonly bool _isOptional;
+    private readonly bool _defaultEnabled;
+
+    internal PipelineStepInfo(string stepId, string moduleTypeId, CallPolicy policy, bool isOptional, bool defaultEnabled)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(stepId);
+        ArgumentException.ThrowIfNullOrEmpty(moduleTypeId);
+
+        _stepId = stepId;
+        _moduleTypeId = moduleTypeId;
+        _policy = policy;
+        _isOptional = isOptional;
+        _defaultEnabled = defaultEnabled;
+    }
+
+    public string StepId => _stepId;
+
+    public string ModuleTypeId => _moduleTypeId;
+
+    public CallPolicy Policy => _policy;
+
+    public bool IsOptional => _isOptional;
+
+    public bool DefaultEnabled => _defaultEnabled;
+}
+
 public sealed class PipelineSlotPlan<TStart, TEnd> : ISlotPlan
 {
     private readonly PipelineExecutor<TStart, TEnd> _executor;
     private readonly int _maxConcurrency;
+    private readonly PipelineStepInfo[] _steps;
 
-    internal PipelineSlotPlan(string slotId, int stepCount, PipelineExecutor<TStart, TEnd> executor, int maxConcurrency)
+    internal PipelineSlotPlan(string slotId, PipelineExecutor<TStart, TEnd> executor, int maxConcurrency, PipelineStepInfo[] steps)
     {
         ArgumentException.ThrowIfNullOrEmpty(slotId);
-
-        if (stepCount < 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(stepCount), stepCount, "Step count must be non-negative.");
-        }
 
         ArgumentNullException.ThrowIfNull(executor);
 
@@ -545,19 +629,23 @@ public sealed class PipelineSlotPlan<TStart, TEnd> : ISlotPlan
             throw new ArgumentOutOfRangeException(nameof(maxConcurrency), maxConcurrency, "MaxConcurrency must be >= 0 (0 means unset).");
         }
 
+        ArgumentNullException.ThrowIfNull(steps);
+
         SlotId = slotId;
-        StepCount = stepCount;
         _executor = executor;
         _maxConcurrency = maxConcurrency;
+        _steps = steps;
     }
 
     public string SlotId { get; }
 
     public SlotKind Kind => SlotKind.Pipeline;
 
-    public int StepCount { get; }
+    public int StepCount => _steps.Length;
 
     public int MaxConcurrency => _maxConcurrency;
+
+    public ReadOnlySpan<PipelineStepInfo> Steps => _steps;
 
     internal ValueTask<Outcome<TEnd>> ExecuteAsync(TStart input, FlowContext flow, ModuleCatalog modules, FlowExecution exec)
         => _executor(input, flow, modules, exec);
