@@ -607,7 +607,7 @@ public static class PlanCompiler
             Use: overrideValue.Use,
             Enabled: overrideValue.Enabled ?? true,
             Args: MergeArgs(baseArgs: null, overrideValue.Args),
-            Policies: overrideValue.Policies);
+            Policies: MergePolicies(basePolicies: null, overrideValue.Policies));
 
     private static IReadOnlyList<ArtifactStep> ApplyStepOverrides(
         string flowId,
@@ -1434,7 +1434,7 @@ public static class PlanCompiler
 
         if (basePolicies is null)
         {
-            return overridePolicies;
+            return CanonicalizeJsonElement(overridePolicies.Value);
         }
 
         var baseJson = basePolicies.Value;
@@ -1442,10 +1442,10 @@ public static class PlanCompiler
 
         if (baseJson.ValueKind != JsonValueKind.Object || overrideJson.ValueKind != JsonValueKind.Object)
         {
-            return overridePolicies;
+            return CanonicalizeJsonElement(overrideJson);
         }
 
-        return MergeObject(baseJson, overrideJson);
+        return MergeObjectDeep(baseJson, overrideJson);
     }
 
     private static JsonElement CanonicalizeJsonElement(JsonElement element)
