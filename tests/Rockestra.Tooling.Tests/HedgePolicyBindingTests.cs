@@ -245,7 +245,7 @@ public sealed class HedgePolicyBindingTests
     }
 
     [Fact]
-    public void Compile_fails_when_retry_and_hedge_are_both_enabled()
+    public void Compile_succeeds_when_retry_and_hedge_are_both_enabled_for_call()
     {
         var catalog = new ModuleCatalogBuilder()
             .AddSingleton<IdentityModule, IdentityArgs, int, int>(
@@ -294,15 +294,61 @@ public sealed class HedgePolicyBindingTests
 
         var result = PlanCompiler.Compile(bundle, registry, catalog);
 
-        Assert.True(result.HasErrors);
-        Assert.Contains(
-            result.Diagnostics,
-            d => d is
-            {
-                Severity: PlanDiagnosticSeverity.Error,
-                Code: "RK4010",
-                Path: "$.base.flows.f1.slots.cg.calls[0].policies.hedge"
-            });
+        Assert.False(result.HasErrors);
+        Assert.NotNull(result.Plan);
+    }
+
+    [Fact]
+    public void Compile_succeeds_when_retry_and_hedge_are_both_enabled_for_step()
+    {
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<IdentityModule, IdentityArgs, int, int>(
+                moduleTypeId: "id",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: new IdentityModule())
+            .Build();
+
+        var bundle = ArtifactBundleJson.Parse("""
+        {
+          "base": {
+            "format_version": 1,
+            "artifact_id": "a1",
+            "flows": {
+              "f1": {
+                "slots": {
+                  "pipe": {
+                    "steps": [
+                      {
+                        "step_id": "s1",
+                        "use": "id",
+                        "enabled": true,
+                        "args": {},
+                        "policies": {
+                          "retry": { "max_attempts": 2, "on": ["fail"] },
+                          "hedge": { "delay_ms": 10, "max_hedges": 1 }
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "overlays": []
+        }
+        """);
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<int>(
+                flowId: "f1",
+                declaredSlotIds: ["pipe"],
+                blueprint: static ctx => new ValueTask<Outcome<int>>(Outcome<int>.Ok(0)))
+            .Build();
+
+        var result = PlanCompiler.Compile(bundle, registry, catalog);
+
+        Assert.False(result.HasErrors);
+        Assert.NotNull(result.Plan);
     }
 }
-

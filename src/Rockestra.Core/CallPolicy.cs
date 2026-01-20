@@ -26,11 +26,6 @@ public readonly struct CallPolicy
             throw new ArgumentOutOfRangeException(nameof(timeoutMs), timeoutMs, "TimeoutMs must be >= 0 (0 means unset).");
         }
 
-        if (retry.IsEnabled && hedge.IsEnabled)
-        {
-            throw new InvalidOperationException("Retry and hedge cannot be enabled at the same time.");
-        }
-
         _timeoutMs = timeoutMs;
         _gate = gate;
         _bulkhead = bulkhead;

@@ -1791,17 +1791,6 @@ public static class PlanCompiler
             }
         }
 
-        if (retry.IsEnabled && hedge.IsEnabled)
-        {
-            diagnostics.Add(new PlanDiagnostic(
-                Severity: PlanDiagnosticSeverity.Error,
-                Code: CodePoliciesBindingFailed,
-                Message: "Retry and hedge cannot be enabled at the same time.",
-                Path: $"{policiesPath}.hedge"));
-            policy = default;
-            return false;
-        }
-
         policy = new CallPolicy(timeoutMs, gate, bulkhead, memo, retry, hedge);
         return true;
     }
