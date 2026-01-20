@@ -337,7 +337,13 @@ public static class PipelineSlotPlan
         FlowExecution exec)
         where TArgs : notnull
     {
-        if (policy.Gate.IsEnabled && !GateEvaluator.IsInGate(policy.Gate, FlowAttributesProvider.Get(flow)))
+        var shadow = policy.Shadow;
+        var isShadow = shadow.IsEnabled;
+
+        var needAttrs = policy.Gate.IsEnabled || (isShadow && shadow.IsDeterministic);
+        var attrs = needAttrs ? FlowAttributesProvider.Get(flow) : FlowAttributesProvider.Empty;
+
+        if (policy.Gate.IsEnabled && !GateEvaluator.IsInGate(policy.Gate, attrs))
         {
             if (typeof(TIn) == typeof(TOut))
             {
@@ -348,9 +354,7 @@ public static class PipelineSlotPlan
             return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Skipped("gate_out"));
         }
 
-        var shadow = policy.Shadow;
-        var isShadow = shadow.IsEnabled;
-        if (isShadow && !ShadowExecution.IsSampled(shadow))
+        if (isShadow && !ShadowExecution.IsSampled(shadow, attrs))
         {
             if (typeof(TIn) == typeof(TOut))
             {

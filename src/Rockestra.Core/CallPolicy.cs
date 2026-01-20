@@ -134,6 +134,8 @@ public readonly struct ShadowPolicy
     private readonly int _timeoutMs;
     private readonly byte _sampleRate;
     private readonly byte _enabled;
+    private readonly string? _hashAttr;
+    private readonly string? _salt;
 
     public ShadowPolicy(int sampleRate, int timeoutMs)
     {
@@ -150,6 +152,30 @@ public readonly struct ShadowPolicy
         _sampleRate = (byte)sampleRate;
         _timeoutMs = timeoutMs;
         _enabled = 1;
+        _hashAttr = null;
+        _salt = null;
+    }
+
+    public ShadowPolicy(int sampleRate, int timeoutMs, string hashAttr, string salt)
+    {
+        if (sampleRate < 0 || sampleRate > 100)
+        {
+            throw new ArgumentOutOfRangeException(nameof(sampleRate), sampleRate, "SampleRate must be in [0,100].");
+        }
+
+        if (timeoutMs < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(timeoutMs), timeoutMs, "TimeoutMs must be >= 0 (0 means unset).");
+        }
+
+        ArgumentException.ThrowIfNullOrEmpty(hashAttr);
+        ArgumentException.ThrowIfNullOrEmpty(salt);
+
+        _sampleRate = (byte)sampleRate;
+        _timeoutMs = timeoutMs;
+        _enabled = 1;
+        _hashAttr = hashAttr;
+        _salt = salt;
     }
 
     public int SampleRate => _sampleRate;
@@ -157,6 +183,12 @@ public readonly struct ShadowPolicy
     public int TimeoutMs => _timeoutMs;
 
     public bool IsEnabled => _enabled != 0;
+
+    public bool IsDeterministic => _hashAttr is not null && _salt is not null;
+
+    public string HashAttr => _hashAttr ?? string.Empty;
+
+    public string Salt => _salt ?? string.Empty;
 }
 
 public readonly struct BulkheadPolicy

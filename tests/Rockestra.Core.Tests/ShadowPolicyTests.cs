@@ -9,6 +9,27 @@ public sealed class ShadowPolicyTests
         public object? GetService(Type serviceType) => null;
     }
 
+    private sealed class AttributesServiceProvider(IFlowAttributes attrs) : IServiceProvider
+    {
+        public object? GetService(Type serviceType)
+            => serviceType == typeof(IFlowAttributes) ? attrs : null;
+    }
+
+    private sealed class TestFlowAttributes(Dictionary<string, string> values) : IFlowAttributes
+    {
+        public bool TryGet(string key, out string value)
+        {
+            if (values.TryGetValue(key, out var v))
+            {
+                value = v;
+                return true;
+            }
+
+            value = string.Empty;
+            return false;
+        }
+    }
+
     private sealed record NoArgs;
 
     private sealed class IdentityModule : IModule<NoArgs, int, int>
@@ -336,5 +357,271 @@ public sealed class ShadowPolicyTests
         Assert.Equal("42", outcome.Value);
         Assert.Equal(1, module.Executions);
     }
-}
 
+    [Fact]
+    public async Task ParallelSlot_shadow_sampling_is_deterministic_with_hash_attr_and_salt()
+    {
+        const string hashAttr = "user_id";
+        const string salt = "shadow_exp_a";
+        const int sampleRate = 50;
+
+        var subject = FindSubject(bucket => bucket < sampleRate, salt);
+        var expectedSampled = ComputeBucket100(salt, subject) < sampleRate;
+        Assert.True(expectedSampled);
+
+        var attrs = new TestFlowAttributes(new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [hashAttr] = subject,
+        });
+
+        var module = new IdentityModule();
+
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<IdentityModule, NoArgs, int, int>(
+                moduleTypeId: "id",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module)
+            .Build();
+
+        var slotPlans = new PlanInstanceBuilder()
+            .Add(
+                flowId: "f1",
+                slotPlan: ParallelSlotPlan
+                    .Create<int, int>(slotId: "cg")
+                    .Call(
+                        callId: "c1",
+                        moduleTypeId: "id",
+                        args: new NoArgs(),
+                        enabled: true,
+                        policy: new CallPolicy(
+                            timeoutMs: 0,
+                            gate: default,
+                            bulkhead: default,
+                            memo: default,
+                            retry: default,
+                            hedge: default,
+                            shadow: new ShadowPolicy(sampleRate, timeoutMs: 0, hashAttr, salt)))
+                    .Build())
+            .Build();
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<OutcomeKind>(
+                flowId: "f1",
+                declaredSlotIds: ["cg"],
+                async ctx =>
+                {
+                    var outcomes = await ctx.Slot("cg")
+                        .Parallel<int, int>()
+                        .Invoke(42);
+
+                    return Outcome<OutcomeKind>.Ok(outcomes[0].Outcome.Kind);
+                })
+            .Build();
+
+        var host = new FlowHost(registry, catalog);
+
+        var flow = new FlowContext(
+            services: new AttributesServiceProvider(attrs),
+            cancellationToken: CancellationToken.None,
+            deadline: new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero),
+            timeProvider: TimeProvider.System,
+            slotPlans);
+
+        for (var i = 0; i < 25; i++)
+        {
+            var outcome = await host.ExecuteAsync<OutcomeKind>("f1", flow);
+            Assert.True(outcome.IsOk);
+            Assert.Equal(OutcomeKind.Ok, outcome.Value);
+        }
+
+        Assert.Equal(25, module.Executions);
+    }
+
+    [Fact]
+    public async Task PipelineSlot_shadow_sampling_is_deterministic_with_hash_attr_and_salt()
+    {
+        const string hashAttr = "user_id";
+        const string salt = "shadow_exp_a";
+        const int sampleRate = 50;
+
+        var subject = FindSubject(bucket => bucket < sampleRate, salt);
+        var expectedSampled = ComputeBucket100(salt, subject) < sampleRate;
+        Assert.True(expectedSampled);
+
+        var attrs = new TestFlowAttributes(new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [hashAttr] = subject,
+        });
+
+        var module = new ToStringModule();
+
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<ToStringModule, NoArgs, int, string>(
+                moduleTypeId: "to_string",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module)
+            .Build();
+
+        var slotPlans = new PlanInstanceBuilder()
+            .Add(
+                flowId: "f1",
+                slotPlan: PipelineSlotPlan
+                    .Create<int>(slotId: "p")
+                    .Step<NoArgs, string>(
+                        stepId: "s1",
+                        moduleTypeId: "to_string",
+                        args: new NoArgs(),
+                        policy: new CallPolicy(
+                            timeoutMs: 0,
+                            gate: default,
+                            bulkhead: default,
+                            memo: default,
+                            retry: default,
+                            hedge: default,
+                            shadow: new ShadowPolicy(sampleRate, timeoutMs: 0, hashAttr, salt)))
+                    .Build())
+            .Build();
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<string>(
+                flowId: "f1",
+                declaredSlotIds: ["p"],
+                blueprint: static ctx => ctx.Slot("p").Pipeline<int, string>().Invoke(42))
+            .Build();
+
+        var host = new FlowHost(registry, catalog);
+
+        var flow = new FlowContext(
+            services: new AttributesServiceProvider(attrs),
+            cancellationToken: CancellationToken.None,
+            deadline: new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero),
+            timeProvider: TimeProvider.System,
+            slotPlans);
+
+        for (var i = 0; i < 25; i++)
+        {
+            var outcome = await host.ExecuteAsync<string>("f1", flow);
+            Assert.True(outcome.IsOk);
+            Assert.Equal("42", outcome.Value);
+        }
+
+        Assert.Equal(25, module.Executions);
+    }
+
+    [Fact]
+    public async Task ParallelSlot_does_not_sample_when_hash_attr_value_is_missing()
+    {
+        const string hashAttr = "user_id";
+        const string salt = "shadow_exp_a";
+        const int sampleRate = 50;
+
+        var module = new IdentityModule();
+
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<IdentityModule, NoArgs, int, int>(
+                moduleTypeId: "id",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module)
+            .Build();
+
+        var slotPlans = new PlanInstanceBuilder()
+            .Add(
+                flowId: "f1",
+                slotPlan: ParallelSlotPlan
+                    .Create<int, int>(slotId: "cg")
+                    .Call(
+                        callId: "c1",
+                        moduleTypeId: "id",
+                        args: new NoArgs(),
+                        enabled: true,
+                        policy: new CallPolicy(
+                            timeoutMs: 0,
+                            gate: default,
+                            bulkhead: default,
+                            memo: default,
+                            retry: default,
+                            hedge: default,
+                            shadow: new ShadowPolicy(sampleRate, timeoutMs: 0, hashAttr, salt)))
+                    .Build())
+            .Build();
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<CallOutcome<int>[]>(
+                flowId: "f1",
+                declaredSlotIds: ["cg"],
+                async ctx =>
+                {
+                    var outcomes = await ctx.Slot("cg")
+                        .Parallel<int, int>()
+                        .Invoke(42);
+
+                    return Outcome<CallOutcome<int>[]>.Ok(outcomes);
+                })
+            .Build();
+
+        var host = new FlowHost(registry, catalog);
+
+        var flow = new FlowContext(
+            services: new EmptyServiceProvider(),
+            cancellationToken: CancellationToken.None,
+            deadline: new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero),
+            timeProvider: TimeProvider.System,
+            slotPlans);
+
+        for (var i = 0; i < 25; i++)
+        {
+            var outcome = await host.ExecuteAsync<CallOutcome<int>[]>("f1", flow);
+            Assert.True(outcome.IsOk);
+            Assert.Equal(OutcomeKind.Skipped, outcome.Value[0].Outcome.Kind);
+            Assert.Equal("shadow_not_sampled", outcome.Value[0].Outcome.Code);
+        }
+
+        Assert.Equal(0, module.Executions);
+    }
+
+    private static string FindSubject(Func<int, bool> predicate, string salt)
+    {
+        for (var i = 0; i < 10_000; i++)
+        {
+            var subject = $"user-{i}";
+            var bucket = ComputeBucket100(salt, subject);
+            if (predicate(bucket))
+            {
+                return subject;
+            }
+        }
+
+        throw new InvalidOperationException("Failed to find a subject that matches the predicate.");
+    }
+
+    private static int ComputeBucket100(string salt, string subject)
+        => (int)(ComputeFnv1a64(salt, subject) % 100);
+
+    private static ulong ComputeFnv1a64(string salt, string subject)
+    {
+        const ulong offset = 14695981039346656037;
+
+        var hash = offset;
+        hash = Add(hash, salt);
+        hash = Add(hash, "|");
+        hash = Add(hash, subject);
+        return hash;
+    }
+
+    private static ulong Add(ulong hash, string value)
+    {
+        for (var i = 0; i < value.Length; i++)
+        {
+            var c = value[i];
+            hash ^= (byte)c;
+            hash *= 1099511628211;
+            hash ^= (byte)(c >> 8);
+            hash *= 1099511628211;
+        }
+
+        return hash;
+    }
+}

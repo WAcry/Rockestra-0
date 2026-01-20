@@ -2,6 +2,8 @@ namespace Rockestra.Core;
 
 internal static class FlowAttributesProvider
 {
+    public static IFlowAttributes Empty => EmptyFlowAttributes.Instance;
+
     public static IFlowAttributes Get(FlowContext flow)
     {
         var attrs = flow.Services.GetService(typeof(IFlowAttributes)) as IFlowAttributes;
@@ -19,4 +21,3 @@ internal static class FlowAttributesProvider
         }
     }
 }
-

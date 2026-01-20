@@ -1875,6 +1875,8 @@ public static class PlanCompiler
 
         var sampleRate = 0;
         var timeoutMs = 0;
+        string? hashAttr = null;
+        string? salt = null;
 
         foreach (var prop in element.EnumerateObject())
         {
@@ -1942,6 +1944,70 @@ public static class PlanCompiler
 
                     break;
 
+                case "hash_attr":
+                    if (prop.Value.ValueKind == JsonValueKind.Null)
+                    {
+                        hashAttr = null;
+                        break;
+                    }
+
+                    if (prop.Value.ValueKind != JsonValueKind.String)
+                    {
+                        diagnostics.Add(new PlanDiagnostic(
+                            Severity: PlanDiagnosticSeverity.Error,
+                            Code: CodePoliciesBindingFailed,
+                            Message: "'policies.shadow.hash_attr' must be a string.",
+                            Path: $"{shadowPath}.hash_attr"));
+                        shadow = default;
+                        return false;
+                    }
+
+                    hashAttr = prop.Value.GetString();
+                    if (string.IsNullOrEmpty(hashAttr))
+                    {
+                        diagnostics.Add(new PlanDiagnostic(
+                            Severity: PlanDiagnosticSeverity.Error,
+                            Code: CodePoliciesBindingFailed,
+                            Message: "'policies.shadow.hash_attr' must be non-empty when set.",
+                            Path: $"{shadowPath}.hash_attr"));
+                        shadow = default;
+                        return false;
+                    }
+
+                    break;
+
+                case "salt":
+                    if (prop.Value.ValueKind == JsonValueKind.Null)
+                    {
+                        salt = null;
+                        break;
+                    }
+
+                    if (prop.Value.ValueKind != JsonValueKind.String)
+                    {
+                        diagnostics.Add(new PlanDiagnostic(
+                            Severity: PlanDiagnosticSeverity.Error,
+                            Code: CodePoliciesBindingFailed,
+                            Message: "'policies.shadow.salt' must be a string.",
+                            Path: $"{shadowPath}.salt"));
+                        shadow = default;
+                        return false;
+                    }
+
+                    salt = prop.Value.GetString();
+                    if (string.IsNullOrEmpty(salt))
+                    {
+                        diagnostics.Add(new PlanDiagnostic(
+                            Severity: PlanDiagnosticSeverity.Error,
+                            Code: CodePoliciesBindingFailed,
+                            Message: "'policies.shadow.salt' must be non-empty when set.",
+                            Path: $"{shadowPath}.salt"));
+                        shadow = default;
+                        return false;
+                    }
+
+                    break;
+
                 default:
                     diagnostics.Add(new PlanDiagnostic(
                         Severity: PlanDiagnosticSeverity.Error,
@@ -1953,7 +2019,31 @@ public static class PlanCompiler
             }
         }
 
-        shadow = new ShadowPolicy(sampleRate, timeoutMs);
+        if (hashAttr is not null && salt is null)
+        {
+            diagnostics.Add(new PlanDiagnostic(
+                Severity: PlanDiagnosticSeverity.Error,
+                Code: CodePoliciesBindingFailed,
+                Message: "'policies.shadow.salt' must be set when 'policies.shadow.hash_attr' is set.",
+                Path: $"{shadowPath}.salt"));
+            shadow = default;
+            return false;
+        }
+
+        if (salt is not null && hashAttr is null)
+        {
+            diagnostics.Add(new PlanDiagnostic(
+                Severity: PlanDiagnosticSeverity.Error,
+                Code: CodePoliciesBindingFailed,
+                Message: "'policies.shadow.hash_attr' must be set when 'policies.shadow.salt' is set.",
+                Path: $"{shadowPath}.hash_attr"));
+            shadow = default;
+            return false;
+        }
+
+        shadow = hashAttr is not null
+            ? new ShadowPolicy(sampleRate, timeoutMs, hashAttr, salt!)
+            : new ShadowPolicy(sampleRate, timeoutMs);
         return true;
     }
 

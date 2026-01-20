@@ -200,6 +200,189 @@ public sealed class ShadowPolicyBindingTests
     }
 
     [Fact]
+    public void Compile_binds_shadow_hash_fields_to_call_policy()
+    {
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<IdentityModule, IdentityArgs, int, int>(
+                moduleTypeId: "id",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: new IdentityModule())
+            .Build();
+
+        var bundle = ArtifactBundleJson.Parse("""
+        {
+          "base": {
+            "format_version": 1,
+            "artifact_id": "a1",
+            "flows": {
+              "f1": {
+                "slots": {
+                  "cg": {
+                    "calls": [
+                      {
+                        "call_id": "c1",
+                        "use": "id",
+                        "enabled": true,
+                        "args": {},
+                        "policies": {
+                          "shadow": {
+                            "sample_rate": 42,
+                            "timeout_ms": 12,
+                            "hash_attr": "user_id",
+                            "salt": "exp_a"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "overlays": []
+        }
+        """);
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<int>(
+                flowId: "f1",
+                declaredSlotIds: ["cg"],
+                blueprint: static _ => new ValueTask<Outcome<int>>(Outcome<int>.Ok(0)))
+            .Build();
+
+        var result = PlanCompiler.Compile(bundle, registry, catalog);
+
+        Assert.False(result.HasErrors);
+        var plan = result.Plan ?? throw new InvalidOperationException("Expected plan.");
+
+        var policy = GetFirstParallelCallPolicy<int, int>(plan, "f1", "cg");
+
+        Assert.True(policy.Shadow.IsEnabled);
+        Assert.Equal(42, policy.Shadow.SampleRate);
+        Assert.Equal(12, policy.Shadow.TimeoutMs);
+        Assert.Equal("user_id", policy.Shadow.HashAttr);
+        Assert.Equal("exp_a", policy.Shadow.Salt);
+        Assert.True(policy.Shadow.IsDeterministic);
+    }
+
+    [Fact]
+    public void Compile_fails_when_shadow_hash_attr_is_set_without_salt()
+    {
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<IdentityModule, IdentityArgs, int, int>(
+                moduleTypeId: "id",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: new IdentityModule())
+            .Build();
+
+        var bundle = ArtifactBundleJson.Parse("""
+        {
+          "base": {
+            "format_version": 1,
+            "artifact_id": "a1",
+            "flows": {
+              "f1": {
+                "slots": {
+                  "cg": {
+                    "calls": [
+                      {
+                        "call_id": "c1",
+                        "use": "id",
+                        "enabled": true,
+                        "args": {},
+                        "policies": { "shadow": { "sample_rate": 42, "hash_attr": "user_id" } }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "overlays": []
+        }
+        """);
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<int>(
+                flowId: "f1",
+                declaredSlotIds: ["cg"],
+                blueprint: static _ => new ValueTask<Outcome<int>>(Outcome<int>.Ok(0)))
+            .Build();
+
+        var result = PlanCompiler.Compile(bundle, registry, catalog);
+
+        Assert.True(result.HasErrors);
+        Assert.Contains(
+            result.Diagnostics,
+            d => d is
+            {
+                Severity: PlanDiagnosticSeverity.Error,
+                Code: "RK4010",
+                Path: "$.base.flows.f1.slots.cg.calls[0].policies.shadow.salt"
+            });
+    }
+
+    [Fact]
+    public void Compile_fails_when_shadow_salt_is_set_without_hash_attr()
+    {
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<IdentityModule, IdentityArgs, int, int>(
+                moduleTypeId: "id",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: new IdentityModule())
+            .Build();
+
+        var bundle = ArtifactBundleJson.Parse("""
+        {
+          "base": {
+            "format_version": 1,
+            "artifact_id": "a1",
+            "flows": {
+              "f1": {
+                "slots": {
+                  "cg": {
+                    "calls": [
+                      {
+                        "call_id": "c1",
+                        "use": "id",
+                        "enabled": true,
+                        "args": {},
+                        "policies": { "shadow": { "sample_rate": 42, "salt": "exp_a" } }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "overlays": []
+        }
+        """);
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<int>(
+                flowId: "f1",
+                declaredSlotIds: ["cg"],
+                blueprint: static _ => new ValueTask<Outcome<int>>(Outcome<int>.Ok(0)))
+            .Build();
+
+        var result = PlanCompiler.Compile(bundle, registry, catalog);
+
+        Assert.True(result.HasErrors);
+        Assert.Contains(
+            result.Diagnostics,
+            d => d is
+            {
+                Severity: PlanDiagnosticSeverity.Error,
+                Code: "RK4010",
+                Path: "$.base.flows.f1.slots.cg.calls[0].policies.shadow.hash_attr"
+            });
+    }
+
+    [Fact]
     public void Compile_fails_when_shadow_timeout_ms_exceeds_guardrails_hard_cap()
     {
         var catalog = new ModuleCatalogBuilder()
@@ -291,4 +474,3 @@ public sealed class ShadowPolicyBindingTests
         return (CallPolicy)policyObject!;
     }
 }
-

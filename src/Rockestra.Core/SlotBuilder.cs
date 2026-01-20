@@ -117,7 +117,7 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
 
             var shadow = policy.Shadow;
             var isShadow = shadow.IsEnabled;
-            if (isShadow && !ShadowExecution.IsSampled(shadow))
+            if (isShadow && !ShadowExecution.IsSampled(shadow, attrs))
             {
                 results[i] = new CallOutcome<TOut>(
                     callId,
