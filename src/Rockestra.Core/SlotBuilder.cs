@@ -407,7 +407,8 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
         static void CancelOtherAttempts(
             List<Task<Outcome<TOut>>> tasks,
             List<CancellationTokenSource?> ctss,
-            Task<Outcome<TOut>> winner)
+            Task<Outcome<TOut>> winner,
+            CancellationTokenSourcePool ctsPool)
         {
             for (var i = 0; i < tasks.Count; i++)
             {
@@ -422,8 +423,31 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                     continue;
                 }
 
-                TryCancelNoThrow(cts);
+                var task = tasks[i];
+
+                if (!task.IsCompleted)
+                {
+                    TryCancelNoThrow(cts);
+                }
+
+                ReturnAttemptCtsWhenCompleted(task, cts, ctsPool);
+                ctss[i] = null;
             }
+        }
+
+        static void ReturnAttemptCtsWhenCompleted(Task<Outcome<TOut>> task, CancellationTokenSource cts, CancellationTokenSourcePool ctsPool)
+        {
+            if (task.IsCompleted)
+            {
+                ctsPool.Return(cts);
+                return;
+            }
+
+            _ = task.ContinueWith(
+                _ => ctsPool.Return(cts),
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
         }
 
         static void TryCancelNoThrow(CancellationTokenSource cts)
@@ -471,7 +495,9 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                 acquiredLimitBulkhead = limitBulkheadLimiter;
             }
 
-            var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(flow.CancellationToken);
+            var ctsPool = CancellationTokenSourcePool.Create(flow.TimeProvider);
+            var timeout = timeoutMs <= 0 ? TimeSpan.Zero : TimeSpan.FromMilliseconds(timeoutMs);
+            var attemptCts = ctsPool.Get(timeout);
 
             var task = ExecuteWithTimeoutAsync(
                 call,
@@ -479,13 +505,15 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                 flow,
                 modules,
                 attemptCts,
-                timeoutMs,
                 timeoutCode,
+                ctsPool,
                 acquiredSlotBulkhead,
-                acquiredLimitBulkhead);
+                acquiredLimitBulkhead,
+                returnAttemptCtsToPool: false);
 
             if (task.IsCompletedSuccessfully)
             {
+                ctsPool.Return(attemptCts);
                 return (Task.FromResult(task.Result), AttemptCts: null);
             }
 
@@ -524,6 +552,10 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             if (firstTask.IsCompletedSuccessfully)
             {
                 var outcome = firstTask.Result;
+                if (firstAttemptCts is not null)
+                {
+                    CancellationTokenSourcePool.Create(flow.TimeProvider).Return(firstAttemptCts);
+                }
 
                 if (sink is not null)
                 {
@@ -594,8 +626,10 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                     attemptOrdinals = new List<int>(capacity: maxHedges + 1) { 1 };
                 }
 
+                var ctsPool = CancellationTokenSourcePool.Create(flow.TimeProvider);
+
                 using var delayCts = new CancellationTokenSource();
-                var delayTask = Task.Delay(TimeSpan.FromMilliseconds(delayMs), time, delayCts.Token);
+                var delay = TimeSpan.FromMilliseconds(delayMs);
 
                 var hedgesStarted = 0;
                 var lastOutcome = default(Outcome<TOut>);
@@ -608,8 +642,9 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                     if (hedgesStarted < maxHedges && !flow.CancellationToken.IsCancellationRequested)
                     {
                         var anyAttempt = Task.WhenAny(tasks);
-                        var completed = await Task.WhenAny(anyAttempt, delayTask).ConfigureAwait(false);
-                        if (completed == delayTask)
+                        var waitAnyAttempt = anyAttempt.WaitAsync(delay, time, delayCts.Token);
+                        await ((Task)waitAnyAttempt).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                        if (!waitAnyAttempt.IsCompletedSuccessfully)
                         {
                             var remainingMs = GetRemainingBudgetMs(time, flow.Deadline);
                             if (remainingMs > 0)
@@ -637,11 +672,6 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                                 hedgesStarted = maxHedges;
                             }
 
-                            if (hedgesStarted < maxHedges && !flow.CancellationToken.IsCancellationRequested)
-                            {
-                                delayTask = Task.Delay(TimeSpan.FromMilliseconds(delayMs), time, delayCts.Token);
-                            }
-
                             continue;
                         }
 
@@ -654,6 +684,7 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
 
                     var outcome = await completedAttempt.ConfigureAwait(false);
                     var index = tasks.IndexOf(completedAttempt);
+                    var completedAttemptCts = index >= 0 ? ctss[index] : null;
                     var attemptOrdinal = (attemptOrdinals is not null && index >= 0) ? attemptOrdinals[index] : 0;
                     var attemptKind = attemptOrdinal == 1 ? AttemptKind.Initial : AttemptKind.Hedge;
                     lastOutcome = outcome;
@@ -683,12 +714,20 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                         }
 
                         delayCts.Cancel();
-                        CancelOtherAttempts(tasks, ctss, completedAttempt);
+                        CancelOtherAttempts(tasks, ctss, completedAttempt, ctsPool);
+                        if (completedAttemptCts is not null)
+                        {
+                            ctsPool.Return(completedAttemptCts);
+                        }
                         return outcome;
                     }
 
                     if (index >= 0)
                     {
+                        if (completedAttemptCts is not null)
+                        {
+                            ctsPool.Return(completedAttemptCts);
+                        }
                         tasks.RemoveAt(index);
                         ctss.RemoveAt(index);
                         attemptOrdinals?.RemoveAt(index);
@@ -789,13 +828,15 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                     attemptKinds = new List<AttemptKind>(capacity: maxAttemptsTotal) { AttemptKind.Initial };
                 }
 
+                var ctsPool = CancellationTokenSourcePool.Create(flow.TimeProvider);
+
                 var attemptsLaunched = 1;
                 var hedgesStarted = 0;
                 var lastOutcome = default(Outcome<TOut>);
                 var lastCompletedAttemptOrdinal = 0;
 
                 using var delayCts = new CancellationTokenSource();
-                var delayTask = Task.Delay(TimeSpan.FromMilliseconds(delayMs), time, delayCts.Token);
+                var delay = TimeSpan.FromMilliseconds(delayMs);
 
                 while (tasks.Count > 0)
                 {
@@ -806,59 +847,46 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                         !flow.CancellationToken.IsCancellationRequested)
                     {
                         var anyAttempt = Task.WhenAny(tasks);
-                        var completed = await Task.WhenAny(anyAttempt, delayTask).ConfigureAwait(false);
-                        if (completed == delayTask)
+                        var waitAnyAttempt = anyAttempt.WaitAsync(delay, time, delayCts.Token);
+                        await ((Task)waitAnyAttempt).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                        if (waitAnyAttempt.IsCompletedSuccessfully || anyAttempt.IsCompleted)
                         {
-                            if (anyAttempt.IsCompleted)
-                            {
-                                completedAttempt = await anyAttempt.ConfigureAwait(false);
-                            }
-                            else
-                            {
-                                var remainingMs = GetRemainingBudgetMs(time, flow.Deadline);
-                                if (remainingMs > 0 && attemptsLaunched < maxAttemptsTotal)
-                                {
-                                    var newAttemptOrdinal = attemptsLaunched + 1;
-                                    if (sink is not null)
-                                    {
-                                        var hedgeTriggered = new HedgeTriggered(flowId, slotId, callId, stepId: null, moduleTypeId, newAttemptOrdinal, delayMs);
-                                        sink.Write(in hedgeTriggered);
-
-                                        var started = new AttemptStarted(flowId, slotId, callId, stepId: null, moduleTypeId, newAttemptOrdinal, AttemptKind.Hedge);
-                                        sink.Write(in started);
-                                    }
-
-                                    var (timeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(desiredTimeoutMs, remainingMs);
-                                    var (task, attemptCts) = StartAttempt(call, input, flow, modules, timeoutMs, timeoutCode, slotBulkheadLimiter, limitBulkheadLimiter);
-
-                                    tasks.Add(task);
-                                    ctss.Add(attemptCts);
-                                    if (attemptOrdinals is not null)
-                                    {
-                                        attemptOrdinals.Add(newAttemptOrdinal);
-                                        attemptKinds!.Add(AttemptKind.Hedge);
-                                    }
-                                    hedgesStarted++;
-                                    attemptsLaunched++;
-                                }
-                                else
-                                {
-                                    hedgesStarted = maxHedges;
-                                }
-
-                                if (hedgesStarted < maxHedges &&
-                                    attemptsLaunched < maxAttemptsTotal &&
-                                    !flow.CancellationToken.IsCancellationRequested)
-                                {
-                                    delayTask = Task.Delay(TimeSpan.FromMilliseconds(delayMs), time, delayCts.Token);
-                                }
-
-                                continue;
-                            }
+                            completedAttempt = await anyAttempt.ConfigureAwait(false);
                         }
                         else
                         {
-                            completedAttempt = await anyAttempt.ConfigureAwait(false);
+                            var remainingMs = GetRemainingBudgetMs(time, flow.Deadline);
+                            if (remainingMs > 0 && attemptsLaunched < maxAttemptsTotal)
+                            {
+                                var newAttemptOrdinal = attemptsLaunched + 1;
+                                if (sink is not null)
+                                {
+                                    var hedgeTriggered = new HedgeTriggered(flowId, slotId, callId, stepId: null, moduleTypeId, newAttemptOrdinal, delayMs);
+                                    sink.Write(in hedgeTriggered);
+
+                                    var started = new AttemptStarted(flowId, slotId, callId, stepId: null, moduleTypeId, newAttemptOrdinal, AttemptKind.Hedge);
+                                    sink.Write(in started);
+                                }
+
+                                var (timeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(desiredTimeoutMs, remainingMs);
+                                var (task, attemptCts) = StartAttempt(call, input, flow, modules, timeoutMs, timeoutCode, slotBulkheadLimiter, limitBulkheadLimiter);
+
+                                tasks.Add(task);
+                                ctss.Add(attemptCts);
+                                if (attemptOrdinals is not null)
+                                {
+                                    attemptOrdinals.Add(newAttemptOrdinal);
+                                    attemptKinds!.Add(AttemptKind.Hedge);
+                                }
+                                hedgesStarted++;
+                                attemptsLaunched++;
+                            }
+                            else
+                            {
+                                hedgesStarted = maxHedges;
+                            }
+
+                            continue;
                         }
                     }
                     else
@@ -868,6 +896,7 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
 
                     var outcome = await completedAttempt.ConfigureAwait(false);
                     var index = tasks.IndexOf(completedAttempt);
+                    var completedAttemptCts = index >= 0 ? ctss[index] : null;
                     var attemptOrdinal = (attemptOrdinals is not null && index >= 0) ? attemptOrdinals[index] : 0;
                     var attemptKind = (attemptKinds is not null && index >= 0) ? attemptKinds[index] : AttemptKind.Initial;
                     lastOutcome = outcome;
@@ -897,12 +926,20 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                         }
 
                         delayCts.Cancel();
-                        CancelOtherAttempts(tasks, ctss, completedAttempt);
+                        CancelOtherAttempts(tasks, ctss, completedAttempt, ctsPool);
+                        if (completedAttemptCts is not null)
+                        {
+                            ctsPool.Return(completedAttemptCts);
+                        }
                         return outcome;
                     }
 
                     if (index >= 0)
                     {
+                        if (completedAttemptCts is not null)
+                        {
+                            ctsPool.Return(completedAttemptCts);
+                        }
                         tasks.RemoveAt(index);
                         ctss.RemoveAt(index);
                         if (attemptOrdinals is not null)
@@ -1176,8 +1213,10 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                 acquiredLimitBulkhead = limitBulkheadLimiter;
             }
 
-            var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(flow.CancellationToken);
-            return ExecuteWithTimeoutAsync(call, input, flow, modules, attemptCts, timeoutMs, timeoutCode, acquiredSlotBulkhead, acquiredLimitBulkhead);
+            var ctsPool = CancellationTokenSourcePool.Create(flow.TimeProvider);
+            var timeout = timeoutMs <= 0 ? TimeSpan.Zero : TimeSpan.FromMilliseconds(timeoutMs);
+            var attemptCts = ctsPool.Get(timeout);
+            return ExecuteWithTimeoutAsync(call, input, flow, modules, attemptCts, timeoutCode, ctsPool, acquiredSlotBulkhead, acquiredLimitBulkhead, returnAttemptCtsToPool: true);
         }
 
         static ValueTask<Outcome<TOut>> ExecuteWithTimeoutAsync(
@@ -1186,88 +1225,93 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             FlowContext flow,
             ModuleCatalog modules,
             CancellationTokenSource attemptCts,
-            int timeoutMs,
             string timeoutCode,
+            CancellationTokenSourcePool ctsPool,
             BulkheadLimiter? slotBulkhead,
-            BulkheadLimiter? limitBulkhead)
+            BulkheadLimiter? limitBulkhead,
+            bool returnAttemptCtsToPool)
         {
+            CancellationTokenRegistration flowCancellationRegistration = default;
             try
             {
+                if (flow.CancellationToken.CanBeCanceled)
+                {
+                    flowCancellationRegistration = flow.CancellationToken.UnsafeRegister(
+                        static cts => ((CancellationTokenSource)cts!).Cancel(),
+                        attemptCts);
+                }
+
                 var task = call.ExecuteAsync(input, flow, modules, attemptCts.Token);
                 if (task.IsCompletedSuccessfully)
                 {
-                    attemptCts.Dispose();
+                    flowCancellationRegistration.Dispose();
                     limitBulkhead?.Release();
                     slotBulkhead?.Release();
+                    if (returnAttemptCtsToPool)
+                    {
+                        ctsPool.Return(attemptCts);
+                    }
                     return new ValueTask<Outcome<TOut>>(task.Result);
                 }
 
-                return AwaitWithTimeoutAsync(task, attemptCts, flow.TimeProvider, timeoutMs, timeoutCode, slotBulkhead, limitBulkhead);
+                return AwaitWithCancellationAsync(task, flow, attemptCts, timeoutCode, flowCancellationRegistration, ctsPool, slotBulkhead, limitBulkhead, returnAttemptCtsToPool);
             }
             catch (OperationCanceledException)
             {
-                var isCanceled = attemptCts.IsCancellationRequested;
-                attemptCts.Dispose();
+                var isTimeout = attemptCts.IsCancellationRequested && !flow.CancellationToken.IsCancellationRequested;
+                flowCancellationRegistration.Dispose();
                 limitBulkhead?.Release();
                 slotBulkhead?.Release();
+                if (returnAttemptCtsToPool)
+                {
+                    ctsPool.Return(attemptCts);
+                }
 
                 return new ValueTask<Outcome<TOut>>(
-                    isCanceled
+                    flow.CancellationToken.IsCancellationRequested
                         ? Outcome<TOut>.Canceled()
+                        : isTimeout
+                        ? Outcome<TOut>.Timeout(timeoutCode)
                         : Outcome<TOut>.Fail(ErrorCodes.UnexpectedCancellation));
             }
             catch (Exception)
             {
-                attemptCts.Dispose();
+                flowCancellationRegistration.Dispose();
                 limitBulkhead?.Release();
                 slotBulkhead?.Release();
+                if (returnAttemptCtsToPool)
+                {
+                    ctsPool.Return(attemptCts);
+                }
                 return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Fail(ErrorCodes.UnhandledException));
             }
 
-            static async ValueTask<Outcome<TOut>> AwaitWithTimeoutAsync(
+            static async ValueTask<Outcome<TOut>> AwaitWithCancellationAsync(
                 ValueTask<Outcome<TOut>> task,
+                FlowContext flow,
                 CancellationTokenSource attemptCts,
-                TimeProvider timeProvider,
-                int timeoutMs,
                 string timeoutCode,
+                CancellationTokenRegistration flowCancellationRegistration,
+                CancellationTokenSourcePool ctsPool,
                 BulkheadLimiter? slotBulkhead,
-                BulkheadLimiter? limitBulkhead)
+                BulkheadLimiter? limitBulkhead,
+                bool returnAttemptCtsToPool)
             {
-                var disposeAttemptCtsInFinally = true;
                 try
                 {
-                    var moduleTask = task.AsTask();
-                    var completed = await Task.WhenAny(
-                            moduleTask,
-                            Task.Delay(TimeSpan.FromMilliseconds(timeoutMs), timeProvider, CancellationToken.None))
-                        .ConfigureAwait(false);
-                    if (completed == moduleTask)
-                    {
-                        return await moduleTask.ConfigureAwait(false);
-                    }
-
-                    attemptCts.Cancel();
-                    disposeAttemptCtsInFinally = false;
-
-                    _ = moduleTask.ContinueWith(
-                        static (t, state) =>
-                        {
-                            if (t.IsFaulted)
-                            {
-                                _ = t.Exception;
-                            }
-
-                            ((CancellationTokenSource)state!).Dispose();
-                        },
-                        attemptCts,
-                        TaskContinuationOptions.ExecuteSynchronously);
+                    return await task.ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (flow.CancellationToken.IsCancellationRequested)
+                {
+                    return Outcome<TOut>.Canceled();
+                }
+                catch (OperationCanceledException) when (attemptCts.IsCancellationRequested)
+                {
                     return Outcome<TOut>.Timeout(timeoutCode);
                 }
                 catch (OperationCanceledException)
                 {
-                    return attemptCts.IsCancellationRequested
-                        ? Outcome<TOut>.Canceled()
-                        : Outcome<TOut>.Fail(ErrorCodes.UnexpectedCancellation);
+                    return Outcome<TOut>.Fail(ErrorCodes.UnexpectedCancellation);
                 }
                 catch (Exception)
                 {
@@ -1275,12 +1319,13 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                 }
                 finally
                 {
+                    flowCancellationRegistration.Dispose();
                     limitBulkhead?.Release();
                     slotBulkhead?.Release();
 
-                    if (disposeAttemptCtsInFinally)
+                    if (returnAttemptCtsToPool)
                     {
-                        attemptCts.Dispose();
+                        ctsPool.Return(attemptCts);
                     }
                 }
             }
