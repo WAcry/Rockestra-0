@@ -59,6 +59,7 @@ public static class PlanCompiler
     private const string CodeGuardrailsMaxTimeoutMsHard = "RK4403";
     private const string CodeGuardrailsModuleNotAllowed = "RK4404";
     private const string CodeGuardrailsMaxHedgesHard = "RK4405";
+    private const string CodeGuardrailsMaxRetryAttemptsHard = "RK4406";
     private const string CodeBulkheadLimitKeyRequiresSlotMaxConcurrency = "RK4501";
     private const string CodeBulkheadLimitKeyConflictingSlotMaxConcurrency = "RK4502";
 
@@ -849,6 +850,17 @@ public static class PlanCompiler
                 continue;
             }
 
+            var maxRetryAttemptsHard = guardrails?.SafetyBudgets?.MaxRetryAttemptsHard;
+            if (maxRetryAttemptsHard is not null && policy.Retry.IsEnabled && policy.Retry.MaxAttempts > maxRetryAttemptsHard.Value)
+            {
+                diagnostics.Add(new PlanDiagnostic(
+                    Severity: PlanDiagnosticSeverity.Error,
+                    Code: CodeGuardrailsMaxRetryAttemptsHard,
+                    Message: $"Call violates guardrails hard cap. max_attempts={policy.Retry.MaxAttempts}, max_retry_attempts_hard={maxRetryAttemptsHard.Value}. call_id='{call.CallId}', module_type_id='{moduleTypeId}'.",
+                    Path: $"{policiesPath}.retry.max_attempts"));
+                continue;
+            }
+
             var maxHedgesHard = guardrails?.SafetyBudgets?.MaxHedgesHard;
             if (maxHedgesHard is not null && policy.Hedge.IsEnabled && policy.Hedge.MaxHedges > maxHedgesHard.Value)
             {
@@ -1204,6 +1216,17 @@ public static class PlanCompiler
                     Code: CodeGuardrailsMaxTimeoutMsHard,
                     Message: $"Call violates guardrails hard cap. shadow.timeout_ms={policy.Shadow.TimeoutMs}, max_timeout_ms_hard={maxTimeoutMsHard.Value}. step_id='{step.StepId}', module_type_id='{moduleTypeId}'.",
                     Path: $"{policiesPath}.shadow.timeout_ms"));
+                continue;
+            }
+
+            var maxRetryAttemptsHard = guardrails?.SafetyBudgets?.MaxRetryAttemptsHard;
+            if (maxRetryAttemptsHard is not null && policy.Retry.IsEnabled && policy.Retry.MaxAttempts > maxRetryAttemptsHard.Value)
+            {
+                diagnostics.Add(new PlanDiagnostic(
+                    Severity: PlanDiagnosticSeverity.Error,
+                    Code: CodeGuardrailsMaxRetryAttemptsHard,
+                    Message: $"Call violates guardrails hard cap. max_attempts={policy.Retry.MaxAttempts}, max_retry_attempts_hard={maxRetryAttemptsHard.Value}. step_id='{step.StepId}', module_type_id='{moduleTypeId}'.",
+                    Path: $"{policiesPath}.retry.max_attempts"));
                 continue;
             }
 

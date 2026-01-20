@@ -247,6 +247,173 @@ public sealed class PlanCompilerGuardrailsTests
     }
 
     [Fact]
+    public void Compile_emits_diagnostics_when_call_retry_max_attempts_exceeds_max_retry_attempts_hard()
+    {
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<IdentityModule, IdentityArgs, int, int>(
+                moduleTypeId: "m1",
+                kind: "cg",
+                semantics: ModuleSemantics.Idempotent,
+                module: new IdentityModule())
+            .Build();
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<int>(
+                flowId: "f1",
+                declaredSlotIds: ["cg"],
+                blueprint: static _ => new ValueTask<Outcome<int>>(Outcome<int>.Ok(0)))
+            .Build();
+
+        var bundle = ArtifactBundleJson.Parse("""
+        {
+          "base": {
+            "format_version": 1,
+            "artifact_id": "a1",
+            "flows": {
+              "f1": {
+                "slots": {
+                  "cg": {
+                    "calls": [
+                      { "call_id": "c1", "use": "m1", "enabled": true, "args": {}, "policies": { "retry": { "max_attempts": 2, "on": ["timeout"] } } }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "overlays": []
+        }
+        """);
+
+        var guardrails = new SlotGuardrails
+        {
+            Shape = SlotShape.Parallel<int, int>(),
+            SafetyBudgets = new SafetyBudgets { MaxRetryAttemptsHard = 1 },
+        };
+
+        var result = PlanCompiler.Compile(
+            bundle,
+            registry,
+            catalog,
+            guardrailsProvider: new SingleSlotGuardrailsProvider("f1", "cg", guardrails));
+
+        Assert.True(result.HasErrors);
+        Assert.Null(result.Plan);
+        Assert.Contains(result.Diagnostics, d => d is { Code: "RK4406", Path: "$.base.flows.f1.slots.cg.calls[0].policies.retry.max_attempts" });
+    }
+
+    [Fact]
+    public void Compile_emits_diagnostics_when_step_retry_max_attempts_exceeds_max_retry_attempts_hard()
+    {
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<IdentityModule, IdentityArgs, int, int>(
+                moduleTypeId: "m1",
+                kind: "cg",
+                semantics: ModuleSemantics.Idempotent,
+                module: new IdentityModule())
+            .Build();
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<int>(
+                flowId: "f1",
+                declaredSlotIds: ["pipe"],
+                blueprint: static _ => new ValueTask<Outcome<int>>(Outcome<int>.Ok(0)))
+            .Build();
+
+        var bundle = ArtifactBundleJson.Parse("""
+        {
+          "base": {
+            "format_version": 1,
+            "artifact_id": "a1",
+            "flows": {
+              "f1": {
+                "slots": {
+                  "pipe": {
+                    "steps": [
+                      { "step_id": "s1", "use": "m1", "enabled": true, "args": {}, "policies": { "retry": { "max_attempts": 2, "on": ["timeout"] } } }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "overlays": []
+        }
+        """);
+
+        var guardrails = new SlotGuardrails
+        {
+            Shape = SlotShape.Pipeline<int, int>(),
+            SafetyBudgets = new SafetyBudgets { MaxRetryAttemptsHard = 1 },
+        };
+
+        var result = PlanCompiler.Compile(
+            bundle,
+            registry,
+            catalog,
+            guardrailsProvider: new SingleSlotGuardrailsProvider("f1", "pipe", guardrails));
+
+        Assert.True(result.HasErrors);
+        Assert.Null(result.Plan);
+        Assert.Contains(result.Diagnostics, d => d is { Code: "RK4406", Path: "$.base.flows.f1.slots.pipe.steps[0].policies.retry.max_attempts" });
+    }
+
+    [Fact]
+    public void Compile_does_not_emit_diagnostics_when_call_retry_max_attempts_within_hard_cap()
+    {
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<IdentityModule, IdentityArgs, int, int>(
+                moduleTypeId: "m1",
+                kind: "cg",
+                semantics: ModuleSemantics.Idempotent,
+                module: new IdentityModule())
+            .Build();
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<int>(
+                flowId: "f1",
+                declaredSlotIds: ["cg"],
+                blueprint: static _ => new ValueTask<Outcome<int>>(Outcome<int>.Ok(0)))
+            .Build();
+
+        var bundle = ArtifactBundleJson.Parse("""
+        {
+          "base": {
+            "format_version": 1,
+            "artifact_id": "a1",
+            "flows": {
+              "f1": {
+                "slots": {
+                  "cg": {
+                    "calls": [
+                      { "call_id": "c1", "use": "m1", "enabled": true, "args": {}, "policies": { "retry": { "max_attempts": 2, "on": ["timeout"] } } }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "overlays": []
+        }
+        """);
+
+        var guardrails = new SlotGuardrails
+        {
+            Shape = SlotShape.Parallel<int, int>(),
+            SafetyBudgets = new SafetyBudgets { MaxRetryAttemptsHard = 2 },
+        };
+
+        var result = PlanCompiler.Compile(
+            bundle,
+            registry,
+            catalog,
+            guardrailsProvider: new SingleSlotGuardrailsProvider("f1", "cg", guardrails));
+
+        Assert.False(result.HasErrors);
+        Assert.NotNull(result.Plan);
+    }
+
+    [Fact]
     public void Compile_emits_diagnostics_when_module_kind_is_not_allowed()
     {
         var catalog = new ModuleCatalogBuilder()
