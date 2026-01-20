@@ -77,6 +77,33 @@ public sealed class CancellationSemanticsTests
         }
     }
 
+    private sealed class HedgeLoserIgnoresCancellationModule : IModule<NoArgs, int, int>
+    {
+        private readonly TaskCompletionSource _firstStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _secondStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<Outcome<int>> _firstCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _executions;
+
+        public Task FirstStarted => _firstStarted.Task;
+
+        public Task SecondStarted => _secondStarted.Task;
+
+        public void CompleteFirst(Outcome<int> outcome) => _firstCompletion.TrySetResult(outcome);
+
+        public ValueTask<Outcome<int>> ExecuteAsync(ModuleContext<NoArgs, int> ctx)
+        {
+            var attempt = Interlocked.Increment(ref _executions);
+            if (attempt == 1)
+            {
+                _firstStarted.TrySetResult();
+                return new ValueTask<Outcome<int>>(_firstCompletion.Task);
+            }
+
+            _secondStarted.TrySetResult();
+            return new ValueTask<Outcome<int>>(Outcome<int>.Ok(123));
+        }
+    }
+
     [Fact]
     public async Task ParallelSlot_maps_module_thrown_OCE_to_fail_when_engine_token_not_canceled()
     {
@@ -507,5 +534,147 @@ public sealed class CancellationSemanticsTests
 
         Assert.Equal(OutcomeKind.Timeout, outcome.Kind);
         Assert.Equal("timeout", outcome.Code);
+    }
+
+    [Fact]
+    public async Task ParallelSlot_hedge_waits_for_loser_to_complete_before_returning()
+    {
+        var module = new HedgeLoserIgnoresCancellationModule();
+        var time = new ManualTimeProvider(new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero));
+
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<HedgeLoserIgnoresCancellationModule, NoArgs, int, int>(
+                moduleTypeId: "ignore_cancel",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module)
+            .Build();
+
+        var slotPlans = new PlanInstanceBuilder()
+            .Add(
+                flowId: "f1",
+                slotPlan: ParallelSlotPlan
+                    .Create<int, int>(slotId: "cg", maxConcurrency: 0)
+                    .Call(
+                        callId: "c1",
+                        moduleTypeId: "ignore_cancel",
+                        args: new NoArgs(),
+                        enabled: true,
+                        policy: new CallPolicy(
+                            timeoutMs: 0,
+                            gate: default,
+                            bulkhead: default,
+                            memo: default,
+                            retry: default,
+                            hedge: new HedgePolicy(delayMs: 10, maxHedges: 1)))
+                    .Build())
+            .Build();
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<CallOutcome<int>[]>(
+                flowId: "f1",
+                static async ctx =>
+                {
+                    var outcomes = await ctx.Slot("cg")
+                        .Parallel<int, int>()
+                        .Invoke(0);
+
+                    return Outcome<CallOutcome<int>[]>.Ok(outcomes);
+                })
+            .Build();
+
+        var host = new FlowHost(registry, catalog);
+
+        var flow = new FlowContext(
+            services: new EmptyServiceProvider(),
+            cancellationToken: CancellationToken.None,
+            deadline: time.GetUtcNow().AddSeconds(30),
+            timeProvider: time,
+            slotPlans);
+
+        var outcomeTask = host.ExecuteAsync<CallOutcome<int>[]>("f1", flow).AsTask();
+        await module.FirstStarted.WaitAsync(TimeSpan.FromSeconds(1));
+
+        time.Advance(TimeSpan.FromMilliseconds(10));
+        await module.SecondStarted.WaitAsync(TimeSpan.FromSeconds(1));
+
+        await Assert.ThrowsAsync<TimeoutException>(
+            () => outcomeTask.WaitAsync(TimeSpan.FromMilliseconds(250)));
+
+        module.CompleteFirst(Outcome<int>.Fail("E_LOSER"));
+
+        var outcome = await outcomeTask.WaitAsync(TimeSpan.FromSeconds(1));
+
+        Assert.True(outcome.IsOk);
+        Assert.Single(outcome.Value);
+        Assert.Equal(OutcomeKind.Ok, outcome.Value[0].Outcome.Kind);
+        Assert.Equal(123, outcome.Value[0].Outcome.Value);
+    }
+
+    [Fact]
+    public async Task PipelineSlot_hedge_waits_for_loser_to_complete_before_returning()
+    {
+        var module = new HedgeLoserIgnoresCancellationModule();
+        var time = new ManualTimeProvider(new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero));
+
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<HedgeLoserIgnoresCancellationModule, NoArgs, int, int>(
+                moduleTypeId: "ignore_cancel",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module)
+            .Build();
+
+        var slotPlans = new PlanInstanceBuilder()
+            .Add(
+                flowId: "f1",
+                slotPlan: PipelineSlotPlan
+                    .Create<int>(slotId: "p", maxConcurrency: 0)
+                    .Step<NoArgs, int>(
+                        stepId: "s1",
+                        moduleTypeId: "ignore_cancel",
+                        args: new NoArgs(),
+                        policy: new CallPolicy(
+                            timeoutMs: 0,
+                            gate: default,
+                            bulkhead: default,
+                            memo: default,
+                            retry: default,
+                            hedge: new HedgePolicy(delayMs: 10, maxHedges: 1)))
+                    .Build())
+            .Build();
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<int>(
+                flowId: "f1",
+                static ctx => ctx.Slot("p")
+                    .Pipeline<int, int>()
+                    .Invoke(0))
+            .Build();
+
+        var host = new FlowHost(registry, catalog);
+
+        var flow = new FlowContext(
+            services: new EmptyServiceProvider(),
+            cancellationToken: CancellationToken.None,
+            deadline: time.GetUtcNow().AddSeconds(30),
+            timeProvider: time,
+            slotPlans);
+
+        var outcomeTask = host.ExecuteAsync<int>("f1", flow).AsTask();
+        await module.FirstStarted.WaitAsync(TimeSpan.FromSeconds(1));
+
+        time.Advance(TimeSpan.FromMilliseconds(10));
+        await module.SecondStarted.WaitAsync(TimeSpan.FromSeconds(1));
+
+        await Assert.ThrowsAsync<TimeoutException>(
+            () => outcomeTask.WaitAsync(TimeSpan.FromMilliseconds(250)));
+
+        module.CompleteFirst(Outcome<int>.Fail("E_LOSER"));
+
+        var outcome = await outcomeTask.WaitAsync(TimeSpan.FromSeconds(1));
+
+        Assert.Equal(OutcomeKind.Ok, outcome.Kind);
+        Assert.Equal(123, outcome.Value);
     }
 }

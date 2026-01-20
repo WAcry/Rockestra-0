@@ -855,12 +855,82 @@ public static class PipelineSlotPlan
                         sink.Write(in winner);
                     }
 
-                    delayCts.Cancel();
-                    CancelOtherAttempts(tasks, ctss, completedAttempt, ctsPool);
-                    if (completedAttemptCts is not null)
+                    await delayCts.CancelAsync();
+
+                    for (var i = 0; i < tasks.Count; i++)
+                    {
+                        if (ReferenceEquals(tasks[i], completedAttempt))
+                        {
+                            continue;
+                        }
+
+                        var cts = ctss[i];
+                        if (cts is null)
+                        {
+                            continue;
+                        }
+
+                        if (!tasks[i].IsCompleted)
+                        {
+                            TryCancelNoThrow(cts);
+                        }
+                    }
+
+                    if (index >= 0)
+                    {
+                        if (completedAttemptCts is not null)
+                        {
+                            ctsPool.Return(completedAttemptCts);
+                        }
+
+                        tasks.RemoveAt(index);
+                        ctss.RemoveAt(index);
+                        if (attemptOrdinals is not null)
+                        {
+                            attemptOrdinals.RemoveAt(index);
+                            attemptKinds!.RemoveAt(index);
+                        }
+                    }
+                    else if (completedAttemptCts is not null)
                     {
                         ctsPool.Return(completedAttemptCts);
                     }
+
+                    while (tasks.Count > 0)
+                    {
+                        var remaining = await Task.WhenAny(tasks).ConfigureAwait(false);
+                        var remainingOutcome = await remaining.ConfigureAwait(false);
+
+                        var remainingIndex = tasks.IndexOf(remaining);
+                        if (remainingIndex < 0)
+                        {
+                            continue;
+                        }
+
+                        var remainingOrdinal = attemptOrdinals is not null ? attemptOrdinals[remainingIndex] : 0;
+                        var remainingKind = attemptKinds is not null ? attemptKinds[remainingIndex] : AttemptKind.Initial;
+
+                        if (sink is not null)
+                        {
+                            var completed = new AttemptCompleted(flowId, slotId, callId: null, stepId, moduleTypeId, remainingOrdinal, remainingKind, remainingOutcome.Kind, remainingOutcome.Code);
+                            sink.Write(in completed);
+                        }
+
+                        var remainingAttemptCts = ctss[remainingIndex];
+                        if (remainingAttemptCts is not null)
+                        {
+                            ctsPool.Return(remainingAttemptCts);
+                        }
+
+                        tasks.RemoveAt(remainingIndex);
+                        ctss.RemoveAt(remainingIndex);
+                        if (attemptOrdinals is not null)
+                        {
+                            attemptOrdinals.RemoveAt(remainingIndex);
+                            attemptKinds!.RemoveAt(remainingIndex);
+                        }
+                    }
+
                     return outcome;
                 }
 
@@ -921,7 +991,7 @@ public static class PipelineSlotPlan
                 }
             }
 
-            delayCts.Cancel();
+            await delayCts.CancelAsync();
 
             if (sink is not null && lastCompletedAttemptOrdinal != 0)
             {
@@ -930,51 +1000,6 @@ public static class PipelineSlotPlan
             }
 
             return lastOutcome;
-        }
-
-        static void CancelOtherAttempts(
-            List<Task<Outcome<TOut>>> tasks,
-            List<CancellationTokenSource?> ctss,
-            Task<Outcome<TOut>> winner,
-            CancellationTokenSourcePool ctsPool)
-        {
-            for (var i = 0; i < tasks.Count; i++)
-            {
-                if (ReferenceEquals(tasks[i], winner))
-                {
-                    continue;
-                }
-
-                var cts = ctss[i];
-                if (cts is null)
-                {
-                    continue;
-                }
-
-                var task = tasks[i];
-                if (!task.IsCompleted)
-                {
-                    TryCancelNoThrow(cts);
-                }
-
-                ReturnAttemptCtsWhenCompleted(task, cts, ctsPool);
-                ctss[i] = null;
-            }
-        }
-
-        static void ReturnAttemptCtsWhenCompleted(Task<Outcome<TOut>> task, CancellationTokenSource cts, CancellationTokenSourcePool ctsPool)
-        {
-            if (task.IsCompleted)
-            {
-                ctsPool.Return(cts);
-                return;
-            }
-
-            _ = task.ContinueWith(
-                _ => ctsPool.Return(cts),
-                CancellationToken.None,
-                TaskContinuationOptions.ExecuteSynchronously,
-                TaskScheduler.Default);
         }
 
         static void TryCancelNoThrow(CancellationTokenSource cts)
@@ -1151,12 +1176,74 @@ public static class PipelineSlotPlan
                         sink.Write(in winner);
                     }
 
-                    delayCts.Cancel();
-                    CancelOtherAttempts(tasks, ctss, completedAttempt, ctsPool);
-                    if (completedAttemptCts is not null)
+                    await delayCts.CancelAsync();
+
+                    for (var i = 0; i < tasks.Count; i++)
+                    {
+                        if (ReferenceEquals(tasks[i], completedAttempt))
+                        {
+                            continue;
+                        }
+
+                        var cts = ctss[i];
+                        if (cts is null)
+                        {
+                            continue;
+                        }
+
+                        if (!tasks[i].IsCompleted)
+                        {
+                            TryCancelNoThrow(cts);
+                        }
+                    }
+
+                    if (index >= 0)
+                    {
+                        if (completedAttemptCts is not null)
+                        {
+                            ctsPool.Return(completedAttemptCts);
+                        }
+
+                        tasks.RemoveAt(index);
+                        ctss.RemoveAt(index);
+                        attemptOrdinals?.RemoveAt(index);
+                    }
+                    else if (completedAttemptCts is not null)
                     {
                         ctsPool.Return(completedAttemptCts);
                     }
+
+                    while (tasks.Count > 0)
+                    {
+                        var remaining = await Task.WhenAny(tasks).ConfigureAwait(false);
+                        var remainingOutcome = await remaining.ConfigureAwait(false);
+
+                        var remainingIndex = tasks.IndexOf(remaining);
+                        if (remainingIndex < 0)
+                        {
+                            continue;
+                        }
+
+                        var remainingOrdinal = attemptOrdinals is not null ? attemptOrdinals[remainingIndex] : 0;
+                        var remainingKind = remainingOrdinal == 1 ? AttemptKind.Initial : AttemptKind.Hedge;
+
+                        if (sink is not null)
+                        {
+                            var completed = new AttemptCompleted(flowId, slotId, callId: null, stepId, moduleTypeId, remainingOrdinal, remainingKind, remainingOutcome.Kind, remainingOutcome.Code);
+                            sink.Write(in completed);
+                        }
+
+                        var remainingAttemptCts = ctss[remainingIndex];
+                        if (remainingAttemptCts is not null)
+                        {
+                            ctsPool.Return(remainingAttemptCts);
+                        }
+
+                        tasks.RemoveAt(remainingIndex);
+                        ctss.RemoveAt(remainingIndex);
+                        attemptOrdinals?.RemoveAt(remainingIndex);
+                    }
+
                     return outcome;
                 }
 
@@ -1172,7 +1259,7 @@ public static class PipelineSlotPlan
                 }
             }
 
-            delayCts.Cancel();
+            await delayCts.CancelAsync();
             if (sink is not null && lastCompletedAttemptOrdinal != 0)
             {
                 var winner = new WinnerChosen(flowId, slotId, callId: null, stepId, moduleTypeId, winnerAttemptOrdinal: lastCompletedAttemptOrdinal);
@@ -1180,51 +1267,6 @@ public static class PipelineSlotPlan
             }
 
             return lastOutcome;
-        }
-
-        static void CancelOtherAttempts(
-            List<Task<Outcome<TOut>>> tasks,
-            List<CancellationTokenSource?> ctss,
-            Task<Outcome<TOut>> winner,
-            CancellationTokenSourcePool ctsPool)
-        {
-            for (var i = 0; i < tasks.Count; i++)
-            {
-                if (ReferenceEquals(tasks[i], winner))
-                {
-                    continue;
-                }
-
-                var cts = ctss[i];
-                if (cts is null)
-                {
-                    continue;
-                }
-
-                var task = tasks[i];
-                if (!task.IsCompleted)
-                {
-                    TryCancelNoThrow(cts);
-                }
-
-                ReturnAttemptCtsWhenCompleted(task, cts, ctsPool);
-                ctss[i] = null;
-            }
-        }
-
-        static void ReturnAttemptCtsWhenCompleted(Task<Outcome<TOut>> task, CancellationTokenSource cts, CancellationTokenSourcePool ctsPool)
-        {
-            if (task.IsCompleted)
-            {
-                ctsPool.Return(cts);
-                return;
-            }
-
-            _ = task.ContinueWith(
-                _ => ctsPool.Return(cts),
-                CancellationToken.None,
-                TaskContinuationOptions.ExecuteSynchronously,
-                TaskScheduler.Default);
         }
 
         static void TryCancelNoThrow(CancellationTokenSource cts)
