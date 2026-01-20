@@ -455,11 +455,14 @@ public static class PipelineSlotPlan
         int remainingMs)
         where TArgs : notnull
     {
+        var sink = flow.Sink;
+
         if (policy.Hedge.IsEnabled)
         {
             if (policy.Retry.IsEnabled)
             {
                 return ExecuteCoreWithRetryAndHedgeAsync<TArgs, TIn, TOut>(
+                    sink,
                     slotId,
                     slotMaxConcurrency,
                     stepId,
@@ -475,6 +478,7 @@ public static class PipelineSlotPlan
             }
 
             return ExecuteCoreWithHedgeAsync<TArgs, TIn, TOut>(
+                sink,
                 slotId,
                 slotMaxConcurrency,
                 stepId,
@@ -496,15 +500,33 @@ public static class PipelineSlotPlan
         }
 
         var attempt = 1;
+        if (sink is not null)
+        {
+            var started = new AttemptStarted(flowId: null, slotId, callId: null, stepId, moduleTypeId, attempt, AttemptKind.Initial);
+            sink.Write(in started);
+        }
+
         var task = ExecuteCoreAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs);
         if (!task.IsCompletedSuccessfully)
         {
-            return AwaitRetryAsync(task, attempt, maxAttempts, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec);
+            return AwaitRetryAsync(sink, task, attempt, maxAttempts, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec);
         }
 
         var outcome = task.Result;
+        if (sink is not null)
+        {
+            var completed = new AttemptCompleted(flowId: null, slotId, callId: null, stepId, moduleTypeId, attempt, AttemptKind.Initial, outcome.Kind, outcome.Code);
+            sink.Write(in completed);
+        }
+
         if (outcome.IsOk || attempt >= maxAttempts || !policy.Retry.ShouldRetry(outcome.Kind))
         {
+            if (sink is not null)
+            {
+                var winner = new WinnerChosen(flowId: null, slotId, callId: null, stepId, moduleTypeId, winnerAttemptOrdinal: attempt);
+                sink.Write(in winner);
+            }
+
             return new ValueTask<Outcome<TOut>>(outcome);
         }
 
@@ -513,26 +535,49 @@ public static class PipelineSlotPlan
             remainingMs = GetRemainingBudgetMs(flow.TimeProvider, flow.Deadline);
             if (remainingMs <= 0)
             {
+                if (sink is not null)
+                {
+                    var winner = new WinnerChosen(flowId: null, slotId, callId: null, stepId, moduleTypeId, winnerAttemptOrdinal: attempt);
+                    sink.Write(in winner);
+                }
+
                 return new ValueTask<Outcome<TOut>>(outcome);
             }
 
             attempt++;
+            if (sink is not null)
+            {
+                var started = new AttemptStarted(flowId: null, slotId, callId: null, stepId, moduleTypeId, attempt, AttemptKind.Retry);
+                sink.Write(in started);
+            }
 
             task = ExecuteCoreAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs);
             if (!task.IsCompletedSuccessfully)
             {
-                return AwaitRetryAsync(task, attempt, maxAttempts, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec);
+                return AwaitRetryAsync(sink, task, attempt, maxAttempts, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec);
             }
 
             outcome = task.Result;
+            if (sink is not null)
+            {
+                var completed = new AttemptCompleted(flowId: null, slotId, callId: null, stepId, moduleTypeId, attempt, AttemptKind.Retry, outcome.Kind, outcome.Code);
+                sink.Write(in completed);
+            }
 
             if (outcome.IsOk || attempt >= maxAttempts || !policy.Retry.ShouldRetry(outcome.Kind))
             {
+                if (sink is not null)
+                {
+                    var winner = new WinnerChosen(flowId: null, slotId, callId: null, stepId, moduleTypeId, winnerAttemptOrdinal: attempt);
+                    sink.Write(in winner);
+                }
+
                 return new ValueTask<Outcome<TOut>>(outcome);
             }
         }
 
         static async ValueTask<Outcome<TOut>> AwaitRetryAsync(
+            IRockestraSink? sink,
             ValueTask<Outcome<TOut>> task,
             int attempt,
             int maxAttempts,
@@ -549,28 +594,57 @@ public static class PipelineSlotPlan
             FlowExecution exec)
         {
             var outcome = await task.ConfigureAwait(false);
+            if (sink is not null)
+            {
+                var attemptKind = attempt == 1 ? AttemptKind.Initial : AttemptKind.Retry;
+                var completed = new AttemptCompleted(flowId: null, slotId, callId: null, stepId, moduleTypeId, attempt, attemptKind, outcome.Kind, outcome.Code);
+                sink.Write(in completed);
+            }
 
             while (true)
             {
                 if (outcome.IsOk || attempt >= maxAttempts || !policy.Retry.ShouldRetry(outcome.Kind))
                 {
+                    if (sink is not null)
+                    {
+                        var winner = new WinnerChosen(flowId: null, slotId, callId: null, stepId, moduleTypeId, winnerAttemptOrdinal: attempt);
+                        sink.Write(in winner);
+                    }
+
                     return outcome;
                 }
 
                 var remainingMs = GetRemainingBudgetMs(flow.TimeProvider, flow.Deadline);
                 if (remainingMs <= 0)
                 {
+                    if (sink is not null)
+                    {
+                        var winner = new WinnerChosen(flowId: null, slotId, callId: null, stepId, moduleTypeId, winnerAttemptOrdinal: attempt);
+                        sink.Write(in winner);
+                    }
+
                     return outcome;
                 }
 
                 attempt++;
+                if (sink is not null)
+                {
+                    var started = new AttemptStarted(flowId: null, slotId, callId: null, stepId, moduleTypeId, attempt, AttemptKind.Retry);
+                    sink.Write(in started);
+                }
                 outcome = await ExecuteCoreAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs)
                     .ConfigureAwait(false);
+                if (sink is not null)
+                {
+                    var completed = new AttemptCompleted(flowId: null, slotId, callId: null, stepId, moduleTypeId, attempt, AttemptKind.Retry, outcome.Kind, outcome.Code);
+                    sink.Write(in completed);
+                }
             }
         }
     }
 
     private static ValueTask<Outcome<TOut>> ExecuteCoreWithRetryAndHedgeAsync<TArgs, TIn, TOut>(
+        IRockestraSink? sink,
         string slotId,
         int slotMaxConcurrency,
         string stepId,
@@ -589,6 +663,12 @@ public static class PipelineSlotPlan
         var maxHedges = policy.Hedge.MaxHedges;
         var delayMs = policy.Hedge.DelayMs;
 
+        if (sink is not null)
+        {
+            var started = new AttemptStarted(flowId: null, slotId, callId: null, stepId, moduleTypeId, attemptOrdinal: 1, AttemptKind.Initial);
+            sink.Write(in started);
+        }
+
         var (timeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(desiredTimeoutMs, remainingMs);
         var (firstTask, firstAttemptCts) = StartAttempt<TArgs, TIn, TOut>(
             slotId,
@@ -605,6 +685,7 @@ public static class PipelineSlotPlan
             timeoutCode);
 
         return AwaitAttemptsAsync(
+            sink,
             firstTask,
             firstAttemptCts,
             slotId,
@@ -623,6 +704,7 @@ public static class PipelineSlotPlan
             delayMs);
 
         static async ValueTask<Outcome<TOut>> AwaitAttemptsAsync(
+            IRockestraSink? sink,
             Task<Outcome<TOut>> firstTask,
             CancellationTokenSource? firstAttemptCts,
             string slotId,
@@ -642,10 +724,18 @@ public static class PipelineSlotPlan
         {
             var tasks = new List<Task<Outcome<TOut>>>(capacity: maxAttemptsTotal) { firstTask };
             var ctss = new List<CancellationTokenSource?>(capacity: maxAttemptsTotal) { firstAttemptCts };
+            List<int>? attemptOrdinals = null;
+            List<AttemptKind>? attemptKinds = null;
+            if (sink is not null)
+            {
+                attemptOrdinals = new List<int>(capacity: maxAttemptsTotal) { 1 };
+                attemptKinds = new List<AttemptKind>(capacity: maxAttemptsTotal) { AttemptKind.Initial };
+            }
 
             var attemptsLaunched = 1;
             var hedgesStarted = 0;
             var lastOutcome = default(Outcome<TOut>);
+            var lastCompletedAttemptOrdinal = 0;
 
             using var delayCts = new CancellationTokenSource();
             var delayTask = Task.Delay(TimeSpan.FromMilliseconds(delayMs), flow.TimeProvider, delayCts.Token);
@@ -668,26 +758,41 @@ public static class PipelineSlotPlan
                         }
                         else
                         {
-                                var remainingMs = GetRemainingBudgetMs(flow.TimeProvider, flow.Deadline);
-                                if (remainingMs > 0 && attemptsLaunched < maxAttemptsTotal)
+                            var remainingMs = GetRemainingBudgetMs(flow.TimeProvider, flow.Deadline);
+                            if (remainingMs > 0 && attemptsLaunched < maxAttemptsTotal)
+                            {
+                                var newAttemptOrdinal = attemptsLaunched + 1;
+                                if (sink is not null)
                                 {
-                                    var (timeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(desiredTimeoutMs, remainingMs);
-                                    var (task, attemptCts) = StartAttempt<TArgs, TIn, TOut>(
-                                        slotId,
-                                        slotMaxConcurrency,
-                                        stepId,
-                                        moduleTypeId,
-                                        args,
-                                        policy,
-                                        input,
-                                        flow,
-                                        modules,
-                                        exec,
-                                        timeoutMs,
-                                        timeoutCode);
+                                    var hedgeTriggered = new HedgeTriggered(flowId: null, slotId, callId: null, stepId, moduleTypeId, newAttemptOrdinal, delayMs);
+                                    sink.Write(in hedgeTriggered);
+
+                                    var started = new AttemptStarted(flowId: null, slotId, callId: null, stepId, moduleTypeId, newAttemptOrdinal, AttemptKind.Hedge);
+                                    sink.Write(in started);
+                                }
+
+                                var (timeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(desiredTimeoutMs, remainingMs);
+                                var (task, attemptCts) = StartAttempt<TArgs, TIn, TOut>(
+                                    slotId,
+                                    slotMaxConcurrency,
+                                    stepId,
+                                    moduleTypeId,
+                                    args,
+                                    policy,
+                                    input,
+                                    flow,
+                                    modules,
+                                    exec,
+                                    timeoutMs,
+                                    timeoutCode);
 
                                 tasks.Add(task);
                                 ctss.Add(attemptCts);
+                                if (attemptOrdinals is not null)
+                                {
+                                    attemptOrdinals.Add(newAttemptOrdinal);
+                                    attemptKinds!.Add(AttemptKind.Hedge);
+                                }
                                 hedgesStarted++;
                                 attemptsLaunched++;
                             }
@@ -717,20 +822,40 @@ public static class PipelineSlotPlan
                 }
 
                 var outcome = await completedAttempt.ConfigureAwait(false);
+                var index = tasks.IndexOf(completedAttempt);
+                var attemptOrdinal = (attemptOrdinals is not null && index >= 0) ? attemptOrdinals[index] : 0;
+                var attemptKind = (attemptKinds is not null && index >= 0) ? attemptKinds[index] : AttemptKind.Initial;
                 lastOutcome = outcome;
+                lastCompletedAttemptOrdinal = attemptOrdinal;
+
+                if (sink is not null)
+                {
+                    var completed = new AttemptCompleted(flowId: null, slotId, callId: null, stepId, moduleTypeId, attemptOrdinal, attemptKind, outcome.Kind, outcome.Code);
+                    sink.Write(in completed);
+                }
 
                 if (outcome.IsOk)
                 {
+                    if (sink is not null)
+                    {
+                        var winner = new WinnerChosen(flowId: null, slotId, callId: null, stepId, moduleTypeId, winnerAttemptOrdinal: attemptOrdinal);
+                        sink.Write(in winner);
+                    }
+
                     delayCts.Cancel();
                     CancelOtherAttempts(tasks, ctss, completedAttempt);
                     return outcome;
                 }
 
-                var index = tasks.IndexOf(completedAttempt);
                 if (index >= 0)
                 {
                     tasks.RemoveAt(index);
                     ctss.RemoveAt(index);
+                    if (attemptOrdinals is not null)
+                    {
+                        attemptOrdinals.RemoveAt(index);
+                        attemptKinds!.RemoveAt(index);
+                    }
                 }
 
                 if (attemptsLaunched < maxAttemptsTotal &&
@@ -738,15 +863,22 @@ public static class PipelineSlotPlan
                     policy.Retry.ShouldRetry(outcome.Kind) &&
                     !flow.CancellationToken.IsCancellationRequested)
                 {
-                        var remainingMs = GetRemainingBudgetMs(flow.TimeProvider, flow.Deadline);
-                        if (remainingMs > 0)
+                    var remainingMs = GetRemainingBudgetMs(flow.TimeProvider, flow.Deadline);
+                    if (remainingMs > 0)
+                    {
+                        var newAttemptOrdinal = attemptsLaunched + 1;
+                        if (sink is not null)
                         {
-                            var (timeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(desiredTimeoutMs, remainingMs);
-                            var (task, attemptCts) = StartAttempt<TArgs, TIn, TOut>(
-                                slotId,
-                                slotMaxConcurrency,
-                                stepId,
-                                moduleTypeId,
+                            var started = new AttemptStarted(flowId: null, slotId, callId: null, stepId, moduleTypeId, newAttemptOrdinal, AttemptKind.Retry);
+                            sink.Write(in started);
+                        }
+
+                        var (timeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(desiredTimeoutMs, remainingMs);
+                        var (task, attemptCts) = StartAttempt<TArgs, TIn, TOut>(
+                            slotId,
+                            slotMaxConcurrency,
+                            stepId,
+                            moduleTypeId,
                             args,
                             policy,
                             input,
@@ -758,12 +890,24 @@ public static class PipelineSlotPlan
 
                         tasks.Add(task);
                         ctss.Add(attemptCts);
+                        if (attemptOrdinals is not null)
+                        {
+                            attemptOrdinals.Add(newAttemptOrdinal);
+                            attemptKinds!.Add(AttemptKind.Retry);
+                        }
                         attemptsLaunched++;
                     }
                 }
             }
 
             delayCts.Cancel();
+
+            if (sink is not null && lastCompletedAttemptOrdinal != 0)
+            {
+                var winner = new WinnerChosen(flowId: null, slotId, callId: null, stepId, moduleTypeId, winnerAttemptOrdinal: lastCompletedAttemptOrdinal);
+                sink.Write(in winner);
+            }
+
             return lastOutcome;
         }
 
@@ -802,6 +946,7 @@ public static class PipelineSlotPlan
     }
 
     private static ValueTask<Outcome<TOut>> ExecuteCoreWithHedgeAsync<TArgs, TIn, TOut>(
+        IRockestraSink? sink,
         string slotId,
         int slotMaxConcurrency,
         string stepId,
@@ -818,6 +963,12 @@ public static class PipelineSlotPlan
     {
         var maxHedges = policy.Hedge.MaxHedges;
         var delayMs = policy.Hedge.DelayMs;
+
+        if (sink is not null)
+        {
+            var started = new AttemptStarted(flowId: null, slotId, callId: null, stepId, moduleTypeId, attemptOrdinal: 1, AttemptKind.Initial);
+            sink.Write(in started);
+        }
 
         var (timeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(desiredTimeoutMs, remainingMs);
         var (firstTask, firstAttemptCts) = StartAttempt<TArgs, TIn, TOut>(
@@ -836,7 +987,17 @@ public static class PipelineSlotPlan
 
         if (firstTask.IsCompletedSuccessfully)
         {
-            return new ValueTask<Outcome<TOut>>(firstTask.Result);
+            var outcome = firstTask.Result;
+            if (sink is not null)
+            {
+                var completed = new AttemptCompleted(flowId: null, slotId, callId: null, stepId, moduleTypeId, attemptOrdinal: 1, AttemptKind.Initial, outcome.Kind, outcome.Code);
+                sink.Write(in completed);
+
+                var winner = new WinnerChosen(flowId: null, slotId, callId: null, stepId, moduleTypeId, winnerAttemptOrdinal: 1);
+                sink.Write(in winner);
+            }
+
+            return new ValueTask<Outcome<TOut>>(outcome);
         }
 
         return AwaitHedgesAsync(firstTask, firstAttemptCts);
@@ -845,12 +1006,18 @@ public static class PipelineSlotPlan
         {
             var tasks = new List<Task<Outcome<TOut>>>(capacity: maxHedges + 1) { firstTask };
             var ctss = new List<CancellationTokenSource?>(capacity: maxHedges + 1) { firstAttemptCts };
+            List<int>? attemptOrdinals = null;
+            if (sink is not null)
+            {
+                attemptOrdinals = new List<int>(capacity: maxHedges + 1) { 1 };
+            }
 
             using var delayCts = new CancellationTokenSource();
             var delayTask = Task.Delay(TimeSpan.FromMilliseconds(delayMs), flow.TimeProvider, delayCts.Token);
 
             var hedgesStarted = 0;
             var lastOutcome = default(Outcome<TOut>);
+            var lastCompletedAttemptOrdinal = 0;
 
             while (tasks.Count > 0)
             {
@@ -865,6 +1032,16 @@ public static class PipelineSlotPlan
                         var remainingMs = GetRemainingBudgetMs(flow.TimeProvider, flow.Deadline);
                         if (remainingMs > 0)
                         {
+                            var newAttemptOrdinal = hedgesStarted + 2;
+                            if (sink is not null)
+                            {
+                                var hedgeTriggered = new HedgeTriggered(flowId: null, slotId, callId: null, stepId, moduleTypeId, newAttemptOrdinal, delayMs);
+                                sink.Write(in hedgeTriggered);
+
+                                var started = new AttemptStarted(flowId: null, slotId, callId: null, stepId, moduleTypeId, newAttemptOrdinal, AttemptKind.Hedge);
+                                sink.Write(in started);
+                            }
+
                             (timeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(desiredTimeoutMs, remainingMs);
                             var (task, attemptCts) = StartAttempt<TArgs, TIn, TOut>(
                                 slotId,
@@ -882,6 +1059,7 @@ public static class PipelineSlotPlan
 
                             tasks.Add(task);
                             ctss.Add(attemptCts);
+                            attemptOrdinals?.Add(newAttemptOrdinal);
                             hedgesStarted++;
                         }
                         else
@@ -905,24 +1083,46 @@ public static class PipelineSlotPlan
                 }
 
                 var outcome = await completedAttempt.ConfigureAwait(false);
+                var index = tasks.IndexOf(completedAttempt);
+                var attemptOrdinal = (attemptOrdinals is not null && index >= 0) ? attemptOrdinals[index] : 0;
+                var attemptKind = attemptOrdinal == 1 ? AttemptKind.Initial : AttemptKind.Hedge;
                 lastOutcome = outcome;
+                lastCompletedAttemptOrdinal = attemptOrdinal;
+
+                if (sink is not null)
+                {
+                    var completed = new AttemptCompleted(flowId: null, slotId, callId: null, stepId, moduleTypeId, attemptOrdinal, attemptKind, outcome.Kind, outcome.Code);
+                    sink.Write(in completed);
+                }
 
                 if (outcome.IsOk)
                 {
+                    if (sink is not null)
+                    {
+                        var winner = new WinnerChosen(flowId: null, slotId, callId: null, stepId, moduleTypeId, winnerAttemptOrdinal: attemptOrdinal);
+                        sink.Write(in winner);
+                    }
+
                     delayCts.Cancel();
                     CancelOtherAttempts(tasks, ctss, completedAttempt);
                     return outcome;
                 }
 
-                var index = tasks.IndexOf(completedAttempt);
                 if (index >= 0)
                 {
                     tasks.RemoveAt(index);
                     ctss.RemoveAt(index);
+                    attemptOrdinals?.RemoveAt(index);
                 }
             }
 
             delayCts.Cancel();
+            if (sink is not null && lastCompletedAttemptOrdinal != 0)
+            {
+                var winner = new WinnerChosen(flowId: null, slotId, callId: null, stepId, moduleTypeId, winnerAttemptOrdinal: lastCompletedAttemptOrdinal);
+                sink.Write(in winner);
+            }
+
             return lastOutcome;
         }
 

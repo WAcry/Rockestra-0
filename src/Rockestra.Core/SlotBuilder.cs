@@ -79,6 +79,7 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
         var pendingCount = 0;
         var time = _flow.TimeProvider;
         var attrs = FlowAttributesProvider.Get(_flow);
+        var sink = _flow.Sink;
         BulkheadStore? bulkheads = null;
         BulkheadLimiter? slotBulkheadLimiter = null;
         string? slotBulkheadKey = null;
@@ -90,11 +91,13 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
         for (var i = 0; i < calls.Length; i++)
         {
             var call = calls[i];
+            var callId = call.CallId;
+            var moduleTypeId = call.ModuleTypeId;
             if (!call.Enabled)
             {
                 results[i] = new CallOutcome<TOut>(
-                    call.CallId,
-                    call.ModuleTypeId,
+                    callId,
+                    moduleTypeId,
                     latencyMs: 0,
                     Outcome<TOut>.Skipped("disabled"));
                 continue;
@@ -105,8 +108,8 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             if (policy.Gate.IsEnabled && !GateEvaluator.IsInGate(policy.Gate, attrs))
             {
                 results[i] = new CallOutcome<TOut>(
-                    call.CallId,
-                    call.ModuleTypeId,
+                    callId,
+                    moduleTypeId,
                     latencyMs: 0,
                     Outcome<TOut>.Skipped("gate_out"));
                 continue;
@@ -117,8 +120,8 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             if (isShadow && !ShadowExecution.IsSampled(shadow))
             {
                 results[i] = new CallOutcome<TOut>(
-                    call.CallId,
-                    call.ModuleTypeId,
+                    callId,
+                    moduleTypeId,
                     latencyMs: 0,
                     Outcome<TOut>.Skipped(ShadowExecution.NotSampledCode));
                 continue;
@@ -128,8 +131,8 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             if (remainingMs <= 0)
             {
                 results[i] = new CallOutcome<TOut>(
-                    call.CallId,
-                    call.ModuleTypeId,
+                    callId,
+                    moduleTypeId,
                     latencyMs: 0,
                     Outcome<TOut>.Skipped(isShadow ? ShadowExecution.BudgetExceededCode : "deadline_exceeded"));
                 continue;
@@ -155,8 +158,8 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                         if (memoOutcomeTask.IsCompletedSuccessfully)
                         {
                             results[i] = new CallOutcome<TOut>(
-                                call.CallId,
-                                call.ModuleTypeId,
+                                callId,
+                                moduleTypeId,
                                 latencyMs: (int)time.GetElapsedTime(memoStartTimestamp).TotalMilliseconds,
                                 memoOutcomeTask.Result);
                             continue;
@@ -166,8 +169,8 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                         pending[pendingCount++] = AwaitAndSetAsync(
                             results,
                             index: i,
-                            call.CallId,
-                            call.ModuleTypeId,
+                            callId,
+                            moduleTypeId,
                             memoStartTimestamp,
                             memoOutcomeTask,
                             time);
@@ -183,8 +186,8 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                         if (memoOutcomeTask.IsCompletedSuccessfully)
                         {
                             results[i] = new CallOutcome<TOut>(
-                                call.CallId,
-                                call.ModuleTypeId,
+                                callId,
+                                moduleTypeId,
                                 latencyMs: (int)time.GetElapsedTime(memoStartTimestamp).TotalMilliseconds,
                                 memoOutcomeTask.Result);
                             continue;
@@ -194,8 +197,8 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                         pending[pendingCount++] = AwaitAndSetAsync(
                             results,
                             index: i,
-                            call.CallId,
-                            call.ModuleTypeId,
+                            callId,
+                            moduleTypeId,
                             memoStartTimestamp,
                             memoOutcomeTask,
                             time);
@@ -206,8 +209,8 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                 {
                     var memoStartTimestamp = time.GetTimestamp();
                     results[i] = new CallOutcome<TOut>(
-                        call.CallId,
-                        call.ModuleTypeId,
+                        callId,
+                        moduleTypeId,
                         latencyMs: (int)time.GetElapsedTime(memoStartTimestamp).TotalMilliseconds,
                         memoTask.Result);
                     continue;
@@ -268,7 +271,22 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
 
             var startTimestamp = time.GetTimestamp();
 
-            var outcomeTask = ExecuteWithRetryAsync(call, input, _flow, _modules, policy, desiredTimeoutMs, remainingMs, attemptSlotBulkheadLimiter, attemptLimitBulkheadLimiter, time);
+            var outcomeTask = ExecuteWithRetryAsync(
+                sink,
+                _flowId,
+                _slotId,
+                callId,
+                moduleTypeId,
+                call,
+                input,
+                _flow,
+                _modules,
+                policy,
+                desiredTimeoutMs,
+                remainingMs,
+                attemptSlotBulkheadLimiter,
+                attemptLimitBulkheadLimiter,
+                time);
             if (memoTcs is not null)
             {
                 outcomeTask = SetMemoAsync(outcomeTask, memoTcs);
@@ -282,8 +300,8 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                 }
 
                 results[i] = new CallOutcome<TOut>(
-                    call.CallId,
-                    call.ModuleTypeId,
+                    callId,
+                    moduleTypeId,
                     latencyMs: (int)time.GetElapsedTime(startTimestamp).TotalMilliseconds,
                     outcome);
                 continue;
@@ -298,8 +316,8 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             pending[pendingCount++] = AwaitAndSetAsync(
                 results,
                 index: i,
-                call.CallId,
-                call.ModuleTypeId,
+                callId,
+                moduleTypeId,
                 startTimestamp,
                 outcomeTask,
                 time);
@@ -475,6 +493,11 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
         }
 
         static ValueTask<Outcome<TOut>> ExecuteWithHedgeAsync(
+            IRockestraSink? sink,
+            string flowId,
+            string slotId,
+            string callId,
+            string moduleTypeId,
             IParallelSlotCall<TIn, TOut> call,
             TIn input,
             FlowContext flow,
@@ -489,15 +512,46 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             var maxHedges = policy.Hedge.MaxHedges;
             var delayMs = policy.Hedge.DelayMs;
 
+            if (sink is not null)
+            {
+                var started = new AttemptStarted(flowId, slotId, callId, stepId: null, moduleTypeId, attemptOrdinal: 1, AttemptKind.Initial);
+                sink.Write(in started);
+            }
+
             var (timeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(desiredTimeoutMs, remainingMs);
             var (firstTask, firstAttemptCts) = StartAttempt(call, input, flow, modules, timeoutMs, timeoutCode, slotBulkheadLimiter, limitBulkheadLimiter);
 
             if (firstTask.IsCompletedSuccessfully)
             {
-                return new ValueTask<Outcome<TOut>>(firstTask.Result);
+                var outcome = firstTask.Result;
+
+                if (sink is not null)
+                {
+                    var completed = new AttemptCompleted(
+                        flowId,
+                        slotId,
+                        callId,
+                        stepId: null,
+                        moduleTypeId,
+                        attemptOrdinal: 1,
+                        AttemptKind.Initial,
+                        outcome.Kind,
+                        outcome.Code);
+                    sink.Write(in completed);
+
+                    var winner = new WinnerChosen(flowId, slotId, callId, stepId: null, moduleTypeId, winnerAttemptOrdinal: 1);
+                    sink.Write(in winner);
+                }
+
+                return new ValueTask<Outcome<TOut>>(outcome);
             }
 
             return AwaitHedgesAsync(
+                sink,
+                flowId,
+                slotId,
+                callId,
+                moduleTypeId,
                 firstTask,
                 firstAttemptCts,
                 call,
@@ -513,6 +567,11 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                 time);
 
             static async ValueTask<Outcome<TOut>> AwaitHedgesAsync(
+                IRockestraSink? sink,
+                string flowId,
+                string slotId,
+                string callId,
+                string moduleTypeId,
                 Task<Outcome<TOut>> firstTask,
                 CancellationTokenSource? firstAttemptCts,
                 IParallelSlotCall<TIn, TOut> call,
@@ -529,12 +588,18 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             {
                 var tasks = new List<Task<Outcome<TOut>>>(capacity: maxHedges + 1) { firstTask };
                 var ctss = new List<CancellationTokenSource?>(capacity: maxHedges + 1) { firstAttemptCts };
+                List<int>? attemptOrdinals = null;
+                if (sink is not null)
+                {
+                    attemptOrdinals = new List<int>(capacity: maxHedges + 1) { 1 };
+                }
 
                 using var delayCts = new CancellationTokenSource();
                 var delayTask = Task.Delay(TimeSpan.FromMilliseconds(delayMs), time, delayCts.Token);
 
                 var hedgesStarted = 0;
                 var lastOutcome = default(Outcome<TOut>);
+                var lastCompletedAttemptOrdinal = 0;
 
                 while (tasks.Count > 0)
                 {
@@ -549,11 +614,22 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                             var remainingMs = GetRemainingBudgetMs(time, flow.Deadline);
                             if (remainingMs > 0)
                             {
+                                var newAttemptOrdinal = hedgesStarted + 2;
+                                if (sink is not null)
+                                {
+                                    var hedgeTriggered = new HedgeTriggered(flowId, slotId, callId, stepId: null, moduleTypeId, newAttemptOrdinal, delayMs);
+                                    sink.Write(in hedgeTriggered);
+
+                                    var started = new AttemptStarted(flowId, slotId, callId, stepId: null, moduleTypeId, newAttemptOrdinal, AttemptKind.Hedge);
+                                    sink.Write(in started);
+                                }
+
                                 var (timeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(desiredTimeoutMs, remainingMs);
                                 var (task, attemptCts) = StartAttempt(call, input, flow, modules, timeoutMs, timeoutCode, slotBulkheadLimiter, limitBulkheadLimiter);
 
                                 tasks.Add(task);
                                 ctss.Add(attemptCts);
+                                attemptOrdinals?.Add(newAttemptOrdinal);
                                 hedgesStarted++;
                             }
                             else
@@ -577,29 +653,66 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                     }
 
                     var outcome = await completedAttempt.ConfigureAwait(false);
+                    var index = tasks.IndexOf(completedAttempt);
+                    var attemptOrdinal = (attemptOrdinals is not null && index >= 0) ? attemptOrdinals[index] : 0;
+                    var attemptKind = attemptOrdinal == 1 ? AttemptKind.Initial : AttemptKind.Hedge;
                     lastOutcome = outcome;
+                    lastCompletedAttemptOrdinal = attemptOrdinal;
+
+                    if (sink is not null)
+                    {
+                        var completed = new AttemptCompleted(
+                            flowId,
+                            slotId,
+                            callId,
+                            stepId: null,
+                            moduleTypeId,
+                            attemptOrdinal,
+                            attemptKind,
+                            outcome.Kind,
+                            outcome.Code);
+                        sink.Write(in completed);
+                    }
 
                     if (outcome.IsOk)
                     {
+                        if (sink is not null)
+                        {
+                            var winner = new WinnerChosen(flowId, slotId, callId, stepId: null, moduleTypeId, winnerAttemptOrdinal: attemptOrdinal);
+                            sink.Write(in winner);
+                        }
+
                         delayCts.Cancel();
                         CancelOtherAttempts(tasks, ctss, completedAttempt);
                         return outcome;
                     }
 
-                    var index = tasks.IndexOf(completedAttempt);
                     if (index >= 0)
                     {
                         tasks.RemoveAt(index);
                         ctss.RemoveAt(index);
+                        attemptOrdinals?.RemoveAt(index);
                     }
                 }
 
                 delayCts.Cancel();
+
+                if (sink is not null && lastCompletedAttemptOrdinal != 0)
+                {
+                    var winner = new WinnerChosen(flowId, slotId, callId, stepId: null, moduleTypeId, winnerAttemptOrdinal: lastCompletedAttemptOrdinal);
+                    sink.Write(in winner);
+                }
+
                 return lastOutcome;
             }
         }
 
         static ValueTask<Outcome<TOut>> ExecuteWithRetryAndHedgeAsync(
+            IRockestraSink? sink,
+            string flowId,
+            string slotId,
+            string callId,
+            string moduleTypeId,
             IParallelSlotCall<TIn, TOut> call,
             TIn input,
             FlowContext flow,
@@ -615,10 +728,21 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             var maxHedges = policy.Hedge.MaxHedges;
             var delayMs = policy.Hedge.DelayMs;
 
+            if (sink is not null)
+            {
+                var started = new AttemptStarted(flowId, slotId, callId, stepId: null, moduleTypeId, attemptOrdinal: 1, AttemptKind.Initial);
+                sink.Write(in started);
+            }
+
             var (timeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(desiredTimeoutMs, remainingMs);
             var (firstTask, firstAttemptCts) = StartAttempt(call, input, flow, modules, timeoutMs, timeoutCode, slotBulkheadLimiter, limitBulkheadLimiter);
 
             return AwaitAttemptsAsync(
+                sink,
+                flowId,
+                slotId,
+                callId,
+                moduleTypeId,
                 firstTask,
                 firstAttemptCts,
                 call,
@@ -635,6 +759,11 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                 time);
 
             static async ValueTask<Outcome<TOut>> AwaitAttemptsAsync(
+                IRockestraSink? sink,
+                string flowId,
+                string slotId,
+                string callId,
+                string moduleTypeId,
                 Task<Outcome<TOut>> firstTask,
                 CancellationTokenSource? firstAttemptCts,
                 IParallelSlotCall<TIn, TOut> call,
@@ -652,10 +781,18 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             {
                 var tasks = new List<Task<Outcome<TOut>>>(capacity: maxAttemptsTotal) { firstTask };
                 var ctss = new List<CancellationTokenSource?>(capacity: maxAttemptsTotal) { firstAttemptCts };
+                List<int>? attemptOrdinals = null;
+                List<AttemptKind>? attemptKinds = null;
+                if (sink is not null)
+                {
+                    attemptOrdinals = new List<int>(capacity: maxAttemptsTotal) { 1 };
+                    attemptKinds = new List<AttemptKind>(capacity: maxAttemptsTotal) { AttemptKind.Initial };
+                }
 
                 var attemptsLaunched = 1;
                 var hedgesStarted = 0;
                 var lastOutcome = default(Outcome<TOut>);
+                var lastCompletedAttemptOrdinal = 0;
 
                 using var delayCts = new CancellationTokenSource();
                 var delayTask = Task.Delay(TimeSpan.FromMilliseconds(delayMs), time, delayCts.Token);
@@ -681,11 +818,26 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                                 var remainingMs = GetRemainingBudgetMs(time, flow.Deadline);
                                 if (remainingMs > 0 && attemptsLaunched < maxAttemptsTotal)
                                 {
+                                    var newAttemptOrdinal = attemptsLaunched + 1;
+                                    if (sink is not null)
+                                    {
+                                        var hedgeTriggered = new HedgeTriggered(flowId, slotId, callId, stepId: null, moduleTypeId, newAttemptOrdinal, delayMs);
+                                        sink.Write(in hedgeTriggered);
+
+                                        var started = new AttemptStarted(flowId, slotId, callId, stepId: null, moduleTypeId, newAttemptOrdinal, AttemptKind.Hedge);
+                                        sink.Write(in started);
+                                    }
+
                                     var (timeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(desiredTimeoutMs, remainingMs);
                                     var (task, attemptCts) = StartAttempt(call, input, flow, modules, timeoutMs, timeoutCode, slotBulkheadLimiter, limitBulkheadLimiter);
 
                                     tasks.Add(task);
                                     ctss.Add(attemptCts);
+                                    if (attemptOrdinals is not null)
+                                    {
+                                        attemptOrdinals.Add(newAttemptOrdinal);
+                                        attemptKinds!.Add(AttemptKind.Hedge);
+                                    }
                                     hedgesStarted++;
                                     attemptsLaunched++;
                                 }
@@ -715,20 +867,49 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                     }
 
                     var outcome = await completedAttempt.ConfigureAwait(false);
+                    var index = tasks.IndexOf(completedAttempt);
+                    var attemptOrdinal = (attemptOrdinals is not null && index >= 0) ? attemptOrdinals[index] : 0;
+                    var attemptKind = (attemptKinds is not null && index >= 0) ? attemptKinds[index] : AttemptKind.Initial;
                     lastOutcome = outcome;
+                    lastCompletedAttemptOrdinal = attemptOrdinal;
+
+                    if (sink is not null)
+                    {
+                        var completed = new AttemptCompleted(
+                            flowId,
+                            slotId,
+                            callId,
+                            stepId: null,
+                            moduleTypeId,
+                            attemptOrdinal,
+                            attemptKind,
+                            outcome.Kind,
+                            outcome.Code);
+                        sink.Write(in completed);
+                    }
 
                     if (outcome.IsOk)
                     {
+                        if (sink is not null)
+                        {
+                            var winner = new WinnerChosen(flowId, slotId, callId, stepId: null, moduleTypeId, winnerAttemptOrdinal: attemptOrdinal);
+                            sink.Write(in winner);
+                        }
+
                         delayCts.Cancel();
                         CancelOtherAttempts(tasks, ctss, completedAttempt);
                         return outcome;
                     }
 
-                    var index = tasks.IndexOf(completedAttempt);
                     if (index >= 0)
                     {
                         tasks.RemoveAt(index);
                         ctss.RemoveAt(index);
+                        if (attemptOrdinals is not null)
+                        {
+                            attemptOrdinals.RemoveAt(index);
+                            attemptKinds!.RemoveAt(index);
+                        }
                     }
 
                     if (attemptsLaunched < maxAttemptsTotal &&
@@ -739,22 +920,46 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                         var remainingMs = GetRemainingBudgetMs(time, flow.Deadline);
                         if (remainingMs > 0)
                         {
+                            var newAttemptOrdinal = attemptsLaunched + 1;
+                            if (sink is not null)
+                            {
+                                var started = new AttemptStarted(flowId, slotId, callId, stepId: null, moduleTypeId, newAttemptOrdinal, AttemptKind.Retry);
+                                sink.Write(in started);
+                            }
+
                             var (timeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(desiredTimeoutMs, remainingMs);
                             var (task, attemptCts) = StartAttempt(call, input, flow, modules, timeoutMs, timeoutCode, slotBulkheadLimiter, limitBulkheadLimiter);
 
                             tasks.Add(task);
                             ctss.Add(attemptCts);
+                            if (attemptOrdinals is not null)
+                            {
+                                attemptOrdinals.Add(newAttemptOrdinal);
+                                attemptKinds!.Add(AttemptKind.Retry);
+                            }
                             attemptsLaunched++;
                         }
                     }
                 }
 
                 delayCts.Cancel();
+
+                if (sink is not null && lastCompletedAttemptOrdinal != 0)
+                {
+                    var winner = new WinnerChosen(flowId, slotId, callId, stepId: null, moduleTypeId, winnerAttemptOrdinal: lastCompletedAttemptOrdinal);
+                    sink.Write(in winner);
+                }
+
                 return lastOutcome;
             }
         }
 
         static ValueTask<Outcome<TOut>> ExecuteWithRetryAsync(
+            IRockestraSink? sink,
+            string flowId,
+            string slotId,
+            string callId,
+            string moduleTypeId,
             IParallelSlotCall<TIn, TOut> call,
             TIn input,
             FlowContext flow,
@@ -770,31 +975,50 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             {
                 if (policy.Retry.IsEnabled)
                 {
-                    return ExecuteWithRetryAndHedgeAsync(call, input, flow, modules, policy, desiredTimeoutMs, remainingMs, slotBulkheadLimiter, limitBulkheadLimiter, time);
+                    return ExecuteWithRetryAndHedgeAsync(sink, flowId, slotId, callId, moduleTypeId, call, input, flow, modules, policy, desiredTimeoutMs, remainingMs, slotBulkheadLimiter, limitBulkheadLimiter, time);
                 }
 
-                return ExecuteWithHedgeAsync(call, input, flow, modules, policy, desiredTimeoutMs, remainingMs, slotBulkheadLimiter, limitBulkheadLimiter, time);
+                return ExecuteWithHedgeAsync(sink, flowId, slotId, callId, moduleTypeId, call, input, flow, modules, policy, desiredTimeoutMs, remainingMs, slotBulkheadLimiter, limitBulkheadLimiter, time);
             }
 
             var maxAttempts = policy.Retry.MaxAttempts;
 
+            if (maxAttempts <= 1)
+            {
+                var (singleAttemptTimeoutMs, singleAttemptTimeoutCode) = ComputeEffectiveTimeoutMs(desiredTimeoutMs, remainingMs);
+                return ExecuteAttemptWithBulkheadsAsync(call, input, flow, modules, singleAttemptTimeoutMs, singleAttemptTimeoutCode, slotBulkheadLimiter, limitBulkheadLimiter);
+            }
+
             var attempt = 1;
+            if (sink is not null)
+            {
+                var started = new AttemptStarted(flowId, slotId, callId, stepId: null, moduleTypeId, attempt, AttemptKind.Initial);
+                sink.Write(in started);
+            }
+
             var (effectiveTimeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(desiredTimeoutMs, remainingMs);
             var task = ExecuteAttemptWithBulkheadsAsync(call, input, flow, modules, effectiveTimeoutMs, timeoutCode, slotBulkheadLimiter, limitBulkheadLimiter);
 
-            if (maxAttempts <= 1)
-            {
-                return task;
-            }
-
             if (!task.IsCompletedSuccessfully)
             {
-                return AwaitRetryAsync(task, attempt, maxAttempts, call, input, flow, modules, policy, desiredTimeoutMs, slotBulkheadLimiter, limitBulkheadLimiter, time);
+                return AwaitRetryAsync(sink, flowId, slotId, callId, moduleTypeId, task, attempt, maxAttempts, call, input, flow, modules, policy, desiredTimeoutMs, slotBulkheadLimiter, limitBulkheadLimiter, time);
             }
 
             var outcome = task.Result;
+            if (sink is not null)
+            {
+                var completed = new AttemptCompleted(flowId, slotId, callId, stepId: null, moduleTypeId, attempt, AttemptKind.Initial, outcome.Kind, outcome.Code);
+                sink.Write(in completed);
+            }
+
             if (outcome.IsOk || attempt >= maxAttempts || !policy.Retry.ShouldRetry(outcome.Kind))
             {
+                if (sink is not null)
+                {
+                    var winner = new WinnerChosen(flowId, slotId, callId, stepId: null, moduleTypeId, winnerAttemptOrdinal: attempt);
+                    sink.Write(in winner);
+                }
+
                 return new ValueTask<Outcome<TOut>>(outcome);
             }
 
@@ -803,27 +1027,55 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                 remainingMs = GetRemainingBudgetMs(time, flow.Deadline);
                 if (remainingMs <= 0)
                 {
+                    if (sink is not null)
+                    {
+                        var winner = new WinnerChosen(flowId, slotId, callId, stepId: null, moduleTypeId, winnerAttemptOrdinal: attempt);
+                        sink.Write(in winner);
+                    }
+
                     return new ValueTask<Outcome<TOut>>(outcome);
                 }
 
                 attempt++;
                 (effectiveTimeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(desiredTimeoutMs, remainingMs);
 
+                if (sink is not null)
+                {
+                    var started = new AttemptStarted(flowId, slotId, callId, stepId: null, moduleTypeId, attempt, AttemptKind.Retry);
+                    sink.Write(in started);
+                }
+
                 task = ExecuteAttemptWithBulkheadsAsync(call, input, flow, modules, effectiveTimeoutMs, timeoutCode, slotBulkheadLimiter, limitBulkheadLimiter);
                 if (!task.IsCompletedSuccessfully)
                 {
-                    return AwaitRetryAsync(task, attempt, maxAttempts, call, input, flow, modules, policy, desiredTimeoutMs, slotBulkheadLimiter, limitBulkheadLimiter, time);
+                    return AwaitRetryAsync(sink, flowId, slotId, callId, moduleTypeId, task, attempt, maxAttempts, call, input, flow, modules, policy, desiredTimeoutMs, slotBulkheadLimiter, limitBulkheadLimiter, time);
                 }
 
                 outcome = task.Result;
+                if (sink is not null)
+                {
+                    var completed = new AttemptCompleted(flowId, slotId, callId, stepId: null, moduleTypeId, attempt, AttemptKind.Retry, outcome.Kind, outcome.Code);
+                    sink.Write(in completed);
+                }
 
                 if (outcome.IsOk || attempt >= maxAttempts || !policy.Retry.ShouldRetry(outcome.Kind))
                 {
+                    if (sink is not null)
+                    {
+                        var winner = new WinnerChosen(flowId, slotId, callId, stepId: null, moduleTypeId, winnerAttemptOrdinal: attempt);
+                        sink.Write(in winner);
+                    }
+
                     return new ValueTask<Outcome<TOut>>(outcome);
                 }
             }
 
             static async ValueTask<Outcome<TOut>> AwaitRetryAsync(
+                IRockestraSink? sink,
+                string flowId,
+                string slotId,
+                string callId,
+                string moduleTypeId,
                 ValueTask<Outcome<TOut>> task,
                 int attempt,
                 int maxAttempts,
@@ -838,25 +1090,54 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                 TimeProvider time)
             {
                 var outcome = await task.ConfigureAwait(false);
+                if (sink is not null)
+                {
+                    var attemptKind = attempt == 1 ? AttemptKind.Initial : AttemptKind.Retry;
+                    var completed = new AttemptCompleted(flowId, slotId, callId, stepId: null, moduleTypeId, attempt, attemptKind, outcome.Kind, outcome.Code);
+                    sink.Write(in completed);
+                }
 
                 while (true)
                 {
                     if (outcome.IsOk || attempt >= maxAttempts || !policy.Retry.ShouldRetry(outcome.Kind))
                     {
+                        if (sink is not null)
+                        {
+                            var winner = new WinnerChosen(flowId, slotId, callId, stepId: null, moduleTypeId, winnerAttemptOrdinal: attempt);
+                            sink.Write(in winner);
+                        }
+
                         return outcome;
                     }
 
                     var remainingMs = GetRemainingBudgetMs(time, flow.Deadline);
                     if (remainingMs <= 0)
                     {
+                        if (sink is not null)
+                        {
+                            var winner = new WinnerChosen(flowId, slotId, callId, stepId: null, moduleTypeId, winnerAttemptOrdinal: attempt);
+                            sink.Write(in winner);
+                        }
+
                         return outcome;
                     }
 
                     attempt++;
 
                     var (timeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(desiredTimeoutMs, remainingMs);
+                    if (sink is not null)
+                    {
+                        var started = new AttemptStarted(flowId, slotId, callId, stepId: null, moduleTypeId, attempt, AttemptKind.Retry);
+                        sink.Write(in started);
+                    }
+
                     outcome = await ExecuteAttemptWithBulkheadsAsync(call, input, flow, modules, timeoutMs, timeoutCode, slotBulkheadLimiter, limitBulkheadLimiter)
                         .ConfigureAwait(false);
+                    if (sink is not null)
+                    {
+                        var completed = new AttemptCompleted(flowId, slotId, callId, stepId: null, moduleTypeId, attempt, AttemptKind.Retry, outcome.Kind, outcome.Code);
+                        sink.Write(in completed);
+                    }
                 }
             }
         }
