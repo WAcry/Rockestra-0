@@ -46,7 +46,7 @@ public sealed class FlowHost
             if (outcomeTask.IsCompletedSuccessfully)
             {
                 var outcome = outcomeTask.Result;
-                var shadowTask = exec.AwaitDeferredShadowsAsync(engineFlow, engineCts);
+                var shadowTask = exec.JoinShadowsAtFlowEndAsync(engineFlow, engineCts);
 
                 if (shadowTask.IsCompletedSuccessfully)
                 {
@@ -101,7 +101,7 @@ public sealed class FlowHost
             {
                 try
                 {
-                    var shadowTask = exec.AwaitDeferredShadowsAsync(flow, engineCts);
+                    var shadowTask = exec.JoinShadowsAtFlowEndAsync(flow, engineCts);
                     if (!shadowTask.IsCompletedSuccessfully)
                     {
                         await shadowTask.ConfigureAwait(false);
@@ -141,7 +141,7 @@ public sealed class FlowHost
             ValueTask shadowTask;
             try
             {
-                shadowTask = exec.AwaitDeferredShadowsAsync(flow, engineCts);
+                shadowTask = exec.JoinShadowsAtFlowEndAsync(flow, engineCts);
             }
             catch
             {

@@ -4,6 +4,7 @@ internal static class ShadowExecution
 {
     public const string NotSampledCode = "shadow_not_sampled";
     public const string BudgetExceededCode = "shadow_budget_exceeded";
+    public const string DeferredCode = "shadow_deferred";
 
     public static bool IsSampled(in ShadowPolicy shadow, IFlowAttributes attrs)
     {

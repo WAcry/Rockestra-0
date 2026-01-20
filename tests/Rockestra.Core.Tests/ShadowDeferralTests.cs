@@ -183,10 +183,14 @@ public sealed class ShadowDeferralTests
         Assert.False(module.Canceled.IsCompleted);
         Assert.False(hostTask.IsCompleted);
 
-        timeProvider.Advance(TimeSpan.FromMilliseconds(10));
-
-        for (var i = 0; i < 50 && !module.Canceled.IsCompleted; i++)
+        for (var i = 0; i < 5; i++)
         {
+            await YieldToThreadPool();
+        }
+
+        for (var i = 0; i < 5000 && !module.Canceled.IsCompleted; i++)
+        {
+            timeProvider.Advance(TimeSpan.FromMilliseconds(1));
             await YieldToThreadPool();
         }
 

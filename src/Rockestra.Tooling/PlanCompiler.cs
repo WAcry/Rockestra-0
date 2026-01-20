@@ -805,6 +805,18 @@ public static class PlanCompiler
                 continue;
             }
 
+            if (policy.Shadow.IsEnabled &&
+                catalog.TryGetMetadata(moduleTypeId, out metadata) &&
+                metadata.Semantics == ModuleSemantics.AtMostOnce)
+            {
+                diagnostics.Add(new PlanDiagnostic(
+                    Severity: PlanDiagnosticSeverity.Error,
+                    Code: CodePoliciesBindingFailed,
+                    Message: $"Shadow is not allowed for AtMostOnce modules. call_id='{call.CallId}', module_type_id='{moduleTypeId}'.",
+                    Path: $"{policiesPath}.shadow"));
+                continue;
+            }
+
             if (!policy.HasTimeout && slotDefaultTimeoutMs != 0)
             {
                 policy = policy.WithTimeoutMs(slotDefaultTimeoutMs);
@@ -847,6 +859,18 @@ public static class PlanCompiler
                     Code: CodeGuardrailsMaxTimeoutMsHard,
                     Message: $"Call violates guardrails hard cap. shadow.timeout_ms={policy.Shadow.TimeoutMs}, max_timeout_ms_hard={maxTimeoutMsHard.Value}. call_id='{call.CallId}', module_type_id='{moduleTypeId}'.",
                     Path: $"{policiesPath}.shadow.timeout_ms"));
+                continue;
+            }
+
+            if (maxTimeoutMsHard is not null &&
+                policy.Shadow.IsEnabled &&
+                policy.Shadow.CapMs > maxTimeoutMsHard.Value)
+            {
+                diagnostics.Add(new PlanDiagnostic(
+                    Severity: PlanDiagnosticSeverity.Error,
+                    Code: CodeGuardrailsMaxTimeoutMsHard,
+                    Message: $"Call violates guardrails hard cap. shadow.cap_ms={policy.Shadow.CapMs}, max_timeout_ms_hard={maxTimeoutMsHard.Value}. call_id='{call.CallId}', module_type_id='{moduleTypeId}'.",
+                    Path: $"{policiesPath}.shadow.cap_ms"));
                 continue;
             }
 
@@ -1177,6 +1201,18 @@ public static class PlanCompiler
                 continue;
             }
 
+            if (policy.Shadow.IsEnabled &&
+                catalog.TryGetMetadata(moduleTypeId, out metadata) &&
+                metadata.Semantics == ModuleSemantics.AtMostOnce)
+            {
+                diagnostics.Add(new PlanDiagnostic(
+                    Severity: PlanDiagnosticSeverity.Error,
+                    Code: CodePoliciesBindingFailed,
+                    Message: $"Shadow is not allowed for AtMostOnce modules. step_id='{step.StepId}', module_type_id='{moduleTypeId}'.",
+                    Path: $"{policiesPath}.shadow"));
+                continue;
+            }
+
             if (!policy.HasTimeout && slotDefaultTimeoutMs != 0)
             {
                 policy = policy.WithTimeoutMs(slotDefaultTimeoutMs);
@@ -1216,6 +1252,18 @@ public static class PlanCompiler
                     Code: CodeGuardrailsMaxTimeoutMsHard,
                     Message: $"Call violates guardrails hard cap. shadow.timeout_ms={policy.Shadow.TimeoutMs}, max_timeout_ms_hard={maxTimeoutMsHard.Value}. step_id='{step.StepId}', module_type_id='{moduleTypeId}'.",
                     Path: $"{policiesPath}.shadow.timeout_ms"));
+                continue;
+            }
+
+            if (maxTimeoutMsHard is not null &&
+                policy.Shadow.IsEnabled &&
+                policy.Shadow.CapMs > maxTimeoutMsHard.Value)
+            {
+                diagnostics.Add(new PlanDiagnostic(
+                    Severity: PlanDiagnosticSeverity.Error,
+                    Code: CodeGuardrailsMaxTimeoutMsHard,
+                    Message: $"Call violates guardrails hard cap. shadow.cap_ms={policy.Shadow.CapMs}, max_timeout_ms_hard={maxTimeoutMsHard.Value}. step_id='{step.StepId}', module_type_id='{moduleTypeId}'.",
+                    Path: $"{policiesPath}.shadow.cap_ms"));
                 continue;
             }
 
@@ -1875,6 +1923,8 @@ public static class PlanCompiler
 
         var sampleRate = 0;
         var timeoutMs = 0;
+        int? capMs = null;
+        var join = ShadowJoinMode.FlowEnd;
         string? hashAttr = null;
         string? salt = null;
 
@@ -1943,6 +1993,77 @@ public static class PlanCompiler
                     }
 
                     break;
+
+                case "cap_ms":
+                    if (prop.Value.ValueKind == JsonValueKind.Null)
+                    {
+                        capMs = null;
+                        break;
+                    }
+
+                    if (prop.Value.ValueKind != JsonValueKind.Number || !prop.Value.TryGetInt32(out var parsedCapMs))
+                    {
+                        diagnostics.Add(new PlanDiagnostic(
+                            Severity: PlanDiagnosticSeverity.Error,
+                            Code: CodePoliciesBindingFailed,
+                            Message: "'policies.shadow.cap_ms' must be an integer.",
+                            Path: $"{shadowPath}.cap_ms"));
+                        shadow = default;
+                        return false;
+                    }
+
+                    if (parsedCapMs <= 0)
+                    {
+                        diagnostics.Add(new PlanDiagnostic(
+                            Severity: PlanDiagnosticSeverity.Error,
+                            Code: CodePoliciesBindingFailed,
+                            Message: "'policies.shadow.cap_ms' must be > 0.",
+                            Path: $"{shadowPath}.cap_ms"));
+                        shadow = default;
+                        return false;
+                    }
+
+                    capMs = parsedCapMs;
+                    break;
+
+                case "join":
+                    if (prop.Value.ValueKind == JsonValueKind.Null)
+                    {
+                        join = ShadowJoinMode.FlowEnd;
+                        break;
+                    }
+
+                    if (prop.Value.ValueKind != JsonValueKind.String)
+                    {
+                        diagnostics.Add(new PlanDiagnostic(
+                            Severity: PlanDiagnosticSeverity.Error,
+                            Code: CodePoliciesBindingFailed,
+                            Message: "'policies.shadow.join' must be a string.",
+                            Path: $"{shadowPath}.join"));
+                        shadow = default;
+                        return false;
+                    }
+
+                    var joinValue = prop.Value.GetString();
+                    if (string.Equals(joinValue, "flow_end", StringComparison.Ordinal))
+                    {
+                        join = ShadowJoinMode.FlowEnd;
+                        break;
+                    }
+
+                    if (string.Equals(joinValue, "step_end", StringComparison.Ordinal))
+                    {
+                        join = ShadowJoinMode.StepEnd;
+                        break;
+                    }
+
+                    diagnostics.Add(new PlanDiagnostic(
+                        Severity: PlanDiagnosticSeverity.Error,
+                        Code: CodePoliciesBindingFailed,
+                        Message: "'policies.shadow.join' must be 'step_end' or 'flow_end'.",
+                        Path: $"{shadowPath}.join"));
+                    shadow = default;
+                    return false;
 
                 case "hash_attr":
                     if (prop.Value.ValueKind == JsonValueKind.Null)
@@ -2019,6 +2140,17 @@ public static class PlanCompiler
             }
         }
 
+        if (capMs is null)
+        {
+            diagnostics.Add(new PlanDiagnostic(
+                Severity: PlanDiagnosticSeverity.Error,
+                Code: CodePoliciesBindingFailed,
+                Message: "Missing required integer: 'policies.shadow.cap_ms'.",
+                Path: $"{shadowPath}.cap_ms"));
+            shadow = default;
+            return false;
+        }
+
         if (hashAttr is not null && salt is null)
         {
             diagnostics.Add(new PlanDiagnostic(
@@ -2042,8 +2174,8 @@ public static class PlanCompiler
         }
 
         shadow = hashAttr is not null
-            ? new ShadowPolicy(sampleRate, timeoutMs, hashAttr, salt!)
-            : new ShadowPolicy(sampleRate, timeoutMs);
+            ? new ShadowPolicy(sampleRate, timeoutMs, capMs.Value, join, hashAttr, salt!)
+            : new ShadowPolicy(sampleRate, timeoutMs, capMs.Value, join);
         return true;
     }
 

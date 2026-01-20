@@ -4,16 +4,19 @@ internal sealed class FlowExecution
 {
     private MemoStore? _memo;
     private BulkheadStore? _bulkheads;
-    private ShadowTaskStore? _shadows;
+    private ShadowCoordinator? _shadows;
 
     public MemoStore Memo => _memo ??= new MemoStore();
 
     public BulkheadStore Bulkheads => _bulkheads ??= new BulkheadStore();
 
-    public ShadowTaskStore Shadows => _shadows ??= new ShadowTaskStore();
+    public ShadowCoordinator Shadows => _shadows ??= new ShadowCoordinator();
 
-    public ValueTask AwaitDeferredShadowsAsync(FlowContext flow, CancellationTokenSource engineCts)
-        => _shadows is null ? default : _shadows.AwaitAsync(flow, engineCts);
+    public ValueTask JoinShadowsAtFlowEndAsync(FlowContext flow, CancellationTokenSource engineCts)
+        => _shadows is null ? default : _shadows.JoinAtFlowEndAsync(flow, engineCts);
+
+    public ValueTask FlushShadowsAsync(FlowContext flow, int? capMsOverride)
+        => _shadows is null ? default : _shadows.FlushAsync(flow, capMsOverride);
 }
 
 internal sealed class BulkheadStore
@@ -182,157 +185,5 @@ internal sealed class MemoStore
             isLeader = true;
             return tcs;
         }
-    }
-}
-
-internal sealed class ShadowTaskStore
-{
-    private List<Task>? _tasks;
-    private int _maxExtraWaitMs;
-    private bool _hasMaxExtraWaitMs;
-
-    public void Defer(Task task, int maxExtraWaitMs)
-    {
-        ArgumentNullException.ThrowIfNull(task);
-
-        if (maxExtraWaitMs <= 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(maxExtraWaitMs), maxExtraWaitMs, "MaxExtraWaitMs must be > 0.");
-        }
-
-        if (task.IsCompleted)
-        {
-            if (task.IsFaulted)
-            {
-                _ = task.Exception;
-            }
-
-            return;
-        }
-
-        if (!_hasMaxExtraWaitMs)
-        {
-            _maxExtraWaitMs = maxExtraWaitMs;
-            _hasMaxExtraWaitMs = true;
-        }
-        else if (_maxExtraWaitMs != maxExtraWaitMs)
-        {
-            throw new InvalidOperationException($"All deferred shadow tasks must use the same maxExtraWaitMs. Existing={_maxExtraWaitMs}, New={maxExtraWaitMs}.");
-        }
-
-        _tasks ??= new List<Task>(capacity: 4);
-        _tasks.Add(ContinueSilently(task));
-    }
-
-    public ValueTask AwaitAsync(FlowContext flow, CancellationTokenSource engineCts)
-    {
-        ArgumentNullException.ThrowIfNull(flow);
-        ArgumentNullException.ThrowIfNull(engineCts);
-
-        var tasks = _tasks;
-        if (tasks is null || tasks.Count == 0)
-        {
-            return default;
-        }
-
-        var all = Task.WhenAll(tasks);
-        if (all.IsCompleted)
-        {
-            return default;
-        }
-
-        var capMs = _maxExtraWaitMs;
-        if (capMs <= 0)
-        {
-            return default;
-        }
-
-        var remainingMs = GetRemainingBudgetMs(flow.TimeProvider, flow.Deadline);
-        if (remainingMs <= 0)
-        {
-            capMs = 0;
-        }
-        else if (capMs > remainingMs)
-        {
-            capMs = remainingMs;
-        }
-
-        return AwaitWithCapAndCancelAsync(all, engineCts, flow.TimeProvider, capMs);
-
-        static async ValueTask AwaitWithCapAndCancelAsync(Task all, CancellationTokenSource engineCts, TimeProvider timeProvider, int capMs)
-        {
-            if (capMs > 0)
-            {
-                try
-                {
-                    await all
-                        .WaitAsync(TimeSpan.FromMilliseconds(capMs), timeProvider, CancellationToken.None)
-                        .ConfigureAwait(false);
-                    return;
-                }
-                catch (TimeoutException)
-                {
-                }
-                catch (OperationCanceledException)
-                {
-                }
-
-                if (all.IsCompleted)
-                {
-                    return;
-                }
-            }
-
-            if (!engineCts.IsCancellationRequested)
-            {
-                try
-                {
-                    engineCts.Cancel();
-                }
-                catch
-                {
-                }
-            }
-
-            await all.ConfigureAwait(false);
-        }
-    }
-
-    private static Task ContinueSilently(Task task)
-    {
-        if (task.IsCompleted)
-        {
-            if (task.IsFaulted)
-            {
-                _ = task.Exception;
-            }
-
-            return Task.CompletedTask;
-        }
-
-        return task.ContinueWith(
-            static (t, _) =>
-            {
-                if (t.IsFaulted)
-                {
-                    _ = t.Exception;
-                }
-            },
-            state: null,
-            cancellationToken: CancellationToken.None,
-            continuationOptions: TaskContinuationOptions.ExecuteSynchronously,
-            scheduler: TaskScheduler.Default);
-    }
-
-    private static int GetRemainingBudgetMs(TimeProvider time, DateTimeOffset deadline)
-    {
-        var remaining = deadline - time.GetUtcNow();
-        var ms = (long)remaining.TotalMilliseconds;
-        if (ms >= int.MaxValue)
-        {
-            return int.MaxValue;
-        }
-
-        return (int)ms;
     }
 }

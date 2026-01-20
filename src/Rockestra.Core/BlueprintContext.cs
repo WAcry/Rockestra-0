@@ -62,7 +62,7 @@ public readonly struct BlueprintContext
             return;
         }
 
-        _exec.Shadows.Defer(task, maxExtraWaitMs);
+        _exec.Shadows.DeferEngine(task, maxExtraWaitMs);
     }
 
     public void DeferShadow(ValueTask shadowTask, int maxExtraWaitMs)
@@ -88,7 +88,7 @@ public readonly struct BlueprintContext
             return;
         }
 
-        _exec.Shadows.Defer(task, maxExtraWaitMs);
+        _exec.Shadows.DeferEngine(task, maxExtraWaitMs);
     }
 
     public void DeferShadow(Task shadowTask, int maxExtraWaitMs)
@@ -110,8 +110,27 @@ public readonly struct BlueprintContext
             return;
         }
 
-        _exec.Shadows.Defer(shadowTask, maxExtraWaitMs);
+        _exec.Shadows.DeferEngine(shadowTask, maxExtraWaitMs);
     }
+
+    public BlueprintShadows Shadows => new(_flow, _exec);
+}
+
+public readonly struct BlueprintShadows
+{
+    private readonly FlowContext _flow;
+    private readonly FlowExecution _exec;
+
+    internal BlueprintShadows(FlowContext flow, FlowExecution exec)
+    {
+        ArgumentNullException.ThrowIfNull(flow);
+        ArgumentNullException.ThrowIfNull(exec);
+        _flow = flow;
+        _exec = exec;
+    }
+
+    public ValueTask FlushAsync(int? capMsOverride = null)
+        => _exec.FlushShadowsAsync(_flow, capMsOverride);
 }
 
 public readonly struct CallBuilder

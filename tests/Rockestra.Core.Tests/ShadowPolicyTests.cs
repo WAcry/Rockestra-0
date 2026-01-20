@@ -84,7 +84,7 @@ public sealed class ShadowPolicyTests
                             memo: default,
                             retry: default,
                             hedge: default,
-                            shadow: new ShadowPolicy(sampleRate: 0, timeoutMs: 0)))
+                            shadow: new ShadowPolicy(sampleRate: 0, timeoutMs: 0, capMs: 10, join: ShadowJoinMode.StepEnd)))
                     .Build())
             .Build();
 
@@ -148,7 +148,7 @@ public sealed class ShadowPolicyTests
                             memo: default,
                             retry: default,
                             hedge: default,
-                            shadow: new ShadowPolicy(sampleRate: 100, timeoutMs: 0)))
+                            shadow: new ShadowPolicy(sampleRate: 100, timeoutMs: 0, capMs: 10, join: ShadowJoinMode.StepEnd)))
                     .Build())
             .Build();
 
@@ -214,7 +214,7 @@ public sealed class ShadowPolicyTests
                             memo: default,
                             retry: default,
                             hedge: default,
-                            shadow: new ShadowPolicy(sampleRate: 100, timeoutMs: 0)))
+                            shadow: new ShadowPolicy(sampleRate: 100, timeoutMs: 0, capMs: 10, join: ShadowJoinMode.StepEnd)))
                     .Build())
             .Build();
 
@@ -251,11 +251,11 @@ public sealed class ShadowPolicyTests
     [Fact]
     public async Task PipelineSlot_skips_shadow_when_sample_rate_is_0()
     {
-        var module = new ToStringModule();
+        var module = new IdentityModule();
 
         var catalog = new ModuleCatalogBuilder()
-            .AddSingleton<ToStringModule, NoArgs, int, string>(
-                moduleTypeId: "to_string",
+            .AddSingleton<IdentityModule, NoArgs, int, int>(
+                moduleTypeId: "id",
                 kind: "test",
                 semantics: ModuleSemantics.Idempotent,
                 module)
@@ -266,9 +266,9 @@ public sealed class ShadowPolicyTests
                 flowId: "f1",
                 slotPlan: PipelineSlotPlan
                     .Create<int>(slotId: "p")
-                    .Step<NoArgs, string>(
+                    .Step<NoArgs, int>(
                         stepId: "s1",
-                        moduleTypeId: "to_string",
+                        moduleTypeId: "id",
                         args: new NoArgs(),
                         policy: new CallPolicy(
                             timeoutMs: 0,
@@ -277,14 +277,14 @@ public sealed class ShadowPolicyTests
                             memo: default,
                             retry: default,
                             hedge: default,
-                            shadow: new ShadowPolicy(sampleRate: 0, timeoutMs: 0)))
+                            shadow: new ShadowPolicy(sampleRate: 0, timeoutMs: 0, capMs: 10, join: ShadowJoinMode.StepEnd)))
                     .Build())
             .Build();
 
         var registry = new FlowRegistryBuilder()
-            .Flow<string>(
+            .Flow<int>(
                 flowId: "f1",
-                static ctx => ctx.Slot("p").Pipeline<int, string>().Invoke(42))
+                static ctx => ctx.Slot("p").Pipeline<int>().Invoke(42))
             .Build();
 
         var host = new FlowHost(registry, catalog);
@@ -296,21 +296,21 @@ public sealed class ShadowPolicyTests
             timeProvider: TimeProvider.System,
             slotPlans);
 
-        var outcome = await host.ExecuteAsync<string>("f1", flow);
+        var outcome = await host.ExecuteAsync<int>("f1", flow);
 
-        Assert.Equal(OutcomeKind.Skipped, outcome.Kind);
-        Assert.Equal("shadow_not_sampled", outcome.Code);
+        Assert.True(outcome.IsOk);
+        Assert.Equal(42, outcome.Value);
         Assert.Equal(0, module.Executions);
     }
 
     [Fact]
     public async Task PipelineSlot_executes_shadow_when_sample_rate_is_100()
     {
-        var module = new ToStringModule();
+        var module = new IdentityModule();
 
         var catalog = new ModuleCatalogBuilder()
-            .AddSingleton<ToStringModule, NoArgs, int, string>(
-                moduleTypeId: "to_string",
+            .AddSingleton<IdentityModule, NoArgs, int, int>(
+                moduleTypeId: "id",
                 kind: "test",
                 semantics: ModuleSemantics.Idempotent,
                 module)
@@ -321,9 +321,9 @@ public sealed class ShadowPolicyTests
                 flowId: "f1",
                 slotPlan: PipelineSlotPlan
                     .Create<int>(slotId: "p")
-                    .Step<NoArgs, string>(
+                    .Step<NoArgs, int>(
                         stepId: "s1",
-                        moduleTypeId: "to_string",
+                        moduleTypeId: "id",
                         args: new NoArgs(),
                         policy: new CallPolicy(
                             timeoutMs: 0,
@@ -332,14 +332,14 @@ public sealed class ShadowPolicyTests
                             memo: default,
                             retry: default,
                             hedge: default,
-                            shadow: new ShadowPolicy(sampleRate: 100, timeoutMs: 0)))
+                            shadow: new ShadowPolicy(sampleRate: 100, timeoutMs: 0, capMs: 10, join: ShadowJoinMode.StepEnd)))
                     .Build())
             .Build();
 
         var registry = new FlowRegistryBuilder()
-            .Flow<string>(
+            .Flow<int>(
                 flowId: "f1",
-                static ctx => ctx.Slot("p").Pipeline<int, string>().Invoke(42))
+                static ctx => ctx.Slot("p").Pipeline<int>().Invoke(42))
             .Build();
 
         var host = new FlowHost(registry, catalog);
@@ -351,10 +351,10 @@ public sealed class ShadowPolicyTests
             timeProvider: TimeProvider.System,
             slotPlans);
 
-        var outcome = await host.ExecuteAsync<string>("f1", flow);
+        var outcome = await host.ExecuteAsync<int>("f1", flow);
 
         Assert.True(outcome.IsOk);
-        Assert.Equal("42", outcome.Value);
+        Assert.Equal(42, outcome.Value);
         Assert.Equal(1, module.Executions);
     }
 
@@ -401,7 +401,7 @@ public sealed class ShadowPolicyTests
                             memo: default,
                             retry: default,
                             hedge: default,
-                            shadow: new ShadowPolicy(sampleRate, timeoutMs: 0, hashAttr, salt)))
+                            shadow: new ShadowPolicy(sampleRate, timeoutMs: 0, capMs: 10, join: ShadowJoinMode.StepEnd, hashAttr, salt)))
                     .Build())
             .Build();
 
@@ -454,11 +454,11 @@ public sealed class ShadowPolicyTests
             [hashAttr] = subject,
         });
 
-        var module = new ToStringModule();
+        var module = new IdentityModule();
 
         var catalog = new ModuleCatalogBuilder()
-            .AddSingleton<ToStringModule, NoArgs, int, string>(
-                moduleTypeId: "to_string",
+            .AddSingleton<IdentityModule, NoArgs, int, int>(
+                moduleTypeId: "id",
                 kind: "test",
                 semantics: ModuleSemantics.Idempotent,
                 module)
@@ -469,9 +469,9 @@ public sealed class ShadowPolicyTests
                 flowId: "f1",
                 slotPlan: PipelineSlotPlan
                     .Create<int>(slotId: "p")
-                    .Step<NoArgs, string>(
+                    .Step<NoArgs, int>(
                         stepId: "s1",
-                        moduleTypeId: "to_string",
+                        moduleTypeId: "id",
                         args: new NoArgs(),
                         policy: new CallPolicy(
                             timeoutMs: 0,
@@ -480,15 +480,15 @@ public sealed class ShadowPolicyTests
                             memo: default,
                             retry: default,
                             hedge: default,
-                            shadow: new ShadowPolicy(sampleRate, timeoutMs: 0, hashAttr, salt)))
+                            shadow: new ShadowPolicy(sampleRate, timeoutMs: 0, capMs: 10, join: ShadowJoinMode.StepEnd, hashAttr, salt)))
                     .Build())
             .Build();
 
         var registry = new FlowRegistryBuilder()
-            .Flow<string>(
+            .Flow<int>(
                 flowId: "f1",
                 declaredSlotIds: ["p"],
-                blueprint: static ctx => ctx.Slot("p").Pipeline<int, string>().Invoke(42))
+                blueprint: static ctx => ctx.Slot("p").Pipeline<int>().Invoke(42))
             .Build();
 
         var host = new FlowHost(registry, catalog);
@@ -502,9 +502,9 @@ public sealed class ShadowPolicyTests
 
         for (var i = 0; i < 25; i++)
         {
-            var outcome = await host.ExecuteAsync<string>("f1", flow);
+            var outcome = await host.ExecuteAsync<int>("f1", flow);
             Assert.True(outcome.IsOk);
-            Assert.Equal("42", outcome.Value);
+            Assert.Equal(42, outcome.Value);
         }
 
         Assert.Equal(25, module.Executions);
@@ -544,7 +544,7 @@ public sealed class ShadowPolicyTests
                             memo: default,
                             retry: default,
                             hedge: default,
-                            shadow: new ShadowPolicy(sampleRate, timeoutMs: 0, hashAttr, salt)))
+                            shadow: new ShadowPolicy(sampleRate, timeoutMs: 0, capMs: 10, join: ShadowJoinMode.StepEnd, hashAttr, salt)))
                     .Build())
             .Build();
 

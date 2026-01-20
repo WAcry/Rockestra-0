@@ -384,6 +384,84 @@ public static class PipelineSlotPlan
 
         var desiredTimeoutMs = (isShadow && shadow.TimeoutMs > 0) ? shadow.TimeoutMs : policy.TimeoutMs;
 
+        if (isShadow)
+        {
+            if (typeof(TIn) != typeof(TOut))
+            {
+                throw new InvalidOperationException(
+                    $"Shadow pipeline steps must not change types. step_id='{stepId}', module_type_id='{moduleTypeId}', in='{typeof(TIn).Name}', out='{typeof(TOut).Name}'.");
+            }
+
+            var passThroughValue = System.Runtime.CompilerServices.Unsafe.As<TIn, TOut>(ref input);
+
+            var ctsPool = CancellationTokenSourcePool.Create(flow.TimeProvider);
+            var shadowCts = ctsPool.Get(Timeout.InfiniteTimeSpan);
+            CancellationTokenRegistration flowCancellationRegistration = default;
+
+            try
+            {
+                if (flow.CancellationToken.CanBeCanceled)
+                {
+                    flowCancellationRegistration = flow.CancellationToken.UnsafeRegister(
+                        static cts => ((CancellationTokenSource)cts!).Cancel(),
+                        shadowCts);
+                }
+
+                var shadowFlow = new FlowContext(
+                    services: flow.Services,
+                    cancellationToken: shadowCts.Token,
+                    deadline: flow.Deadline,
+                    timeProvider: flow.TimeProvider,
+                    slotPlans: flow.SlotPlans)
+                {
+                    Sink = flow.Sink,
+                };
+
+                var shadowOutcomeTask = ExecuteCoreWithRetryAsync<TArgs, TIn, TOut>(flowId, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, shadowFlow, modules, exec, remainingMs);
+                if (shadowOutcomeTask.IsCompletedSuccessfully)
+                {
+                    flowCancellationRegistration.Dispose();
+                    ctsPool.Return(shadowCts);
+
+                    return new ValueTask<Outcome<TOut>>(
+                        inputKind == OutcomeKind.Fallback ? Outcome<TOut>.Fallback(passThroughValue) : Outcome<TOut>.Ok(passThroughValue));
+                }
+
+                var shadowTask = shadowOutcomeTask.AsTask();
+
+                if (shadow.Join == ShadowJoinMode.FlowEnd)
+                {
+                    exec.Shadows.Register(shadowTask, shadowCts, flowCancellationRegistration, shadow.CapMs);
+                    return new ValueTask<Outcome<TOut>>(
+                        inputKind == OutcomeKind.Fallback ? Outcome<TOut>.Fallback(passThroughValue) : Outcome<TOut>.Ok(passThroughValue));
+                }
+
+                return AwaitJoinAndReturnAsync(exec, shadowTask, shadowCts, flowCancellationRegistration, shadow.CapMs, flow, passThroughValue, inputKind);
+            }
+            catch
+            {
+                flowCancellationRegistration.Dispose();
+                ctsPool.Return(shadowCts);
+
+                return new ValueTask<Outcome<TOut>>(
+                    inputKind == OutcomeKind.Fallback ? Outcome<TOut>.Fallback(passThroughValue) : Outcome<TOut>.Ok(passThroughValue));
+            }
+
+            static async ValueTask<Outcome<TOut>> AwaitJoinAndReturnAsync(
+                FlowExecution exec,
+                Task shadowTask,
+                CancellationTokenSource shadowCts,
+                CancellationTokenRegistration flowCancellationRegistration,
+                int capMs,
+                FlowContext flow,
+                TOut passThroughValue,
+                OutcomeKind inputKind)
+            {
+                await exec.Shadows.JoinOneAsync(shadowTask, shadowCts, flowCancellationRegistration, capMs, flow).ConfigureAwait(false);
+                return inputKind == OutcomeKind.Fallback ? Outcome<TOut>.Fallback(passThroughValue) : Outcome<TOut>.Ok(passThroughValue);
+            }
+        }
+
         if (policy.Memo.IsEnabled)
         {
             var memoKey = policy.Memo.Key ?? string.Empty;

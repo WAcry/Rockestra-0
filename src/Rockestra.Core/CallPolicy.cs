@@ -132,12 +132,14 @@ public readonly struct HedgePolicy
 public readonly struct ShadowPolicy
 {
     private readonly int _timeoutMs;
+    private readonly int _capMs;
     private readonly byte _sampleRate;
     private readonly byte _enabled;
+    private readonly ShadowJoinMode _join;
     private readonly string? _hashAttr;
     private readonly string? _salt;
 
-    public ShadowPolicy(int sampleRate, int timeoutMs)
+    public ShadowPolicy(int sampleRate, int timeoutMs, int capMs, ShadowJoinMode join)
     {
         if (sampleRate < 0 || sampleRate > 100)
         {
@@ -147,16 +149,28 @@ public readonly struct ShadowPolicy
         if (timeoutMs < 0)
         {
             throw new ArgumentOutOfRangeException(nameof(timeoutMs), timeoutMs, "TimeoutMs must be >= 0 (0 means unset).");
+        }
+
+        if (capMs <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(capMs), capMs, "CapMs must be > 0.");
+        }
+
+        if (join != ShadowJoinMode.FlowEnd && join != ShadowJoinMode.StepEnd)
+        {
+            throw new ArgumentOutOfRangeException(nameof(join), join, "Join must be FlowEnd or StepEnd.");
         }
 
         _sampleRate = (byte)sampleRate;
         _timeoutMs = timeoutMs;
+        _capMs = capMs;
         _enabled = 1;
+        _join = join;
         _hashAttr = null;
         _salt = null;
     }
 
-    public ShadowPolicy(int sampleRate, int timeoutMs, string hashAttr, string salt)
+    public ShadowPolicy(int sampleRate, int timeoutMs, int capMs, ShadowJoinMode join, string hashAttr, string salt)
     {
         if (sampleRate < 0 || sampleRate > 100)
         {
@@ -166,6 +180,16 @@ public readonly struct ShadowPolicy
         if (timeoutMs < 0)
         {
             throw new ArgumentOutOfRangeException(nameof(timeoutMs), timeoutMs, "TimeoutMs must be >= 0 (0 means unset).");
+        }
+
+        if (capMs <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(capMs), capMs, "CapMs must be > 0.");
+        }
+
+        if (join != ShadowJoinMode.FlowEnd && join != ShadowJoinMode.StepEnd)
+        {
+            throw new ArgumentOutOfRangeException(nameof(join), join, "Join must be FlowEnd or StepEnd.");
         }
 
         ArgumentException.ThrowIfNullOrEmpty(hashAttr);
@@ -173,7 +197,9 @@ public readonly struct ShadowPolicy
 
         _sampleRate = (byte)sampleRate;
         _timeoutMs = timeoutMs;
+        _capMs = capMs;
         _enabled = 1;
+        _join = join;
         _hashAttr = hashAttr;
         _salt = salt;
     }
@@ -182,13 +208,23 @@ public readonly struct ShadowPolicy
 
     public int TimeoutMs => _timeoutMs;
 
+    public int CapMs => _capMs;
+
     public bool IsEnabled => _enabled != 0;
+
+    public ShadowJoinMode Join => _join;
 
     public bool IsDeterministic => _hashAttr is not null && _salt is not null;
 
     public string HashAttr => _hashAttr ?? string.Empty;
 
     public string Salt => _salt ?? string.Empty;
+}
+
+public enum ShadowJoinMode : byte
+{
+    FlowEnd = 0,
+    StepEnd = 1,
 }
 
 public readonly struct BulkheadPolicy

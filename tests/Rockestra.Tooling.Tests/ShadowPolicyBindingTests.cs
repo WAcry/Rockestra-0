@@ -52,7 +52,7 @@ public sealed class ShadowPolicyBindingTests
                         "use": "id",
                         "enabled": true,
                         "args": {},
-                        "policies": { "shadow": { "sample_rate": 10, "nope": true } }
+                        "policies": { "shadow": { "sample_rate": 10, "cap_ms": 10, "nope": true } }
                       }
                     ]
                   }
@@ -110,7 +110,7 @@ public sealed class ShadowPolicyBindingTests
                         "use": "id",
                         "enabled": true,
                         "args": {},
-                        "policies": { "shadow": { "sample_rate": "nope" } }
+                        "policies": { "shadow": { "sample_rate": "nope", "cap_ms": 10 } }
                       }
                     ]
                   }
@@ -168,7 +168,7 @@ public sealed class ShadowPolicyBindingTests
                         "use": "id",
                         "enabled": true,
                         "args": {},
-                        "policies": { "shadow": { "sample_rate": 42, "timeout_ms": 12 } }
+                        "policies": { "shadow": { "sample_rate": 42, "timeout_ms": 12, "cap_ms": 10 } }
                       }
                     ]
                   }
@@ -197,6 +197,8 @@ public sealed class ShadowPolicyBindingTests
         Assert.True(policy.Shadow.IsEnabled);
         Assert.Equal(42, policy.Shadow.SampleRate);
         Assert.Equal(12, policy.Shadow.TimeoutMs);
+        Assert.Equal(10, policy.Shadow.CapMs);
+        Assert.Equal(ShadowJoinMode.FlowEnd, policy.Shadow.Join);
     }
 
     [Fact]
@@ -229,6 +231,7 @@ public sealed class ShadowPolicyBindingTests
                           "shadow": {
                             "sample_rate": 42,
                             "timeout_ms": 12,
+                            "cap_ms": 10,
                             "hash_attr": "user_id",
                             "salt": "exp_a"
                           }
@@ -261,6 +264,8 @@ public sealed class ShadowPolicyBindingTests
         Assert.True(policy.Shadow.IsEnabled);
         Assert.Equal(42, policy.Shadow.SampleRate);
         Assert.Equal(12, policy.Shadow.TimeoutMs);
+        Assert.Equal(10, policy.Shadow.CapMs);
+        Assert.Equal(ShadowJoinMode.FlowEnd, policy.Shadow.Join);
         Assert.Equal("user_id", policy.Shadow.HashAttr);
         Assert.Equal("exp_a", policy.Shadow.Salt);
         Assert.True(policy.Shadow.IsDeterministic);
@@ -292,7 +297,7 @@ public sealed class ShadowPolicyBindingTests
                         "use": "id",
                         "enabled": true,
                         "args": {},
-                        "policies": { "shadow": { "sample_rate": 42, "hash_attr": "user_id" } }
+                        "policies": { "shadow": { "sample_rate": 42, "cap_ms": 10, "hash_attr": "user_id" } }
                       }
                     ]
                   }
@@ -350,7 +355,7 @@ public sealed class ShadowPolicyBindingTests
                         "use": "id",
                         "enabled": true,
                         "args": {},
-                        "policies": { "shadow": { "sample_rate": 42, "salt": "exp_a" } }
+                        "policies": { "shadow": { "sample_rate": 42, "cap_ms": 10, "salt": "exp_a" } }
                       }
                     ]
                   }
@@ -408,7 +413,7 @@ public sealed class ShadowPolicyBindingTests
                         "use": "id",
                         "enabled": true,
                         "args": {},
-                        "policies": { "shadow": { "sample_rate": 100, "timeout_ms": 101 } }
+                        "policies": { "shadow": { "sample_rate": 100, "timeout_ms": 101, "cap_ms": 10 } }
                       }
                     ]
                   }
@@ -443,6 +448,186 @@ public sealed class ShadowPolicyBindingTests
                 Severity: PlanDiagnosticSeverity.Error,
                 Code: "RK4403",
                 Path: "$.base.flows.f1.slots.cg.calls[0].policies.shadow.timeout_ms"
+            });
+    }
+
+    [Fact]
+    public void Compile_fails_when_shadow_join_is_invalid()
+    {
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<IdentityModule, IdentityArgs, int, int>(
+                moduleTypeId: "id",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: new IdentityModule())
+            .Build();
+
+        var bundle = ArtifactBundleJson.Parse("""
+        {
+          "base": {
+            "format_version": 1,
+            "artifact_id": "a1",
+            "flows": {
+              "f1": {
+                "slots": {
+                  "cg": {
+                    "calls": [
+                      {
+                        "call_id": "c1",
+                        "use": "id",
+                        "enabled": true,
+                        "args": {},
+                        "policies": { "shadow": { "sample_rate": 100, "cap_ms": 10, "join": "nope" } }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "overlays": []
+        }
+        """);
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<int>(
+                flowId: "f1",
+                declaredSlotIds: ["cg"],
+                blueprint: static _ => new ValueTask<Outcome<int>>(Outcome<int>.Ok(0)))
+            .Build();
+
+        var result = PlanCompiler.Compile(bundle, registry, catalog);
+
+        Assert.True(result.HasErrors);
+        Assert.Contains(
+            result.Diagnostics,
+            d => d is
+            {
+                Severity: PlanDiagnosticSeverity.Error,
+                Code: "RK4010",
+                Path: "$.base.flows.f1.slots.cg.calls[0].policies.shadow.join"
+            });
+    }
+
+    [Fact]
+    public void Compile_fails_when_shadow_cap_ms_is_missing()
+    {
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<IdentityModule, IdentityArgs, int, int>(
+                moduleTypeId: "id",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: new IdentityModule())
+            .Build();
+
+        var bundle = ArtifactBundleJson.Parse("""
+        {
+          "base": {
+            "format_version": 1,
+            "artifact_id": "a1",
+            "flows": {
+              "f1": {
+                "slots": {
+                  "cg": {
+                    "calls": [
+                      {
+                        "call_id": "c1",
+                        "use": "id",
+                        "enabled": true,
+                        "args": {},
+                        "policies": { "shadow": { "sample_rate": 100 } }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "overlays": []
+        }
+        """);
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<int>(
+                flowId: "f1",
+                declaredSlotIds: ["cg"],
+                blueprint: static _ => new ValueTask<Outcome<int>>(Outcome<int>.Ok(0)))
+            .Build();
+
+        var result = PlanCompiler.Compile(bundle, registry, catalog);
+
+        Assert.True(result.HasErrors);
+        Assert.Contains(
+            result.Diagnostics,
+            d => d is
+            {
+                Severity: PlanDiagnosticSeverity.Error,
+                Code: "RK4010",
+                Path: "$.base.flows.f1.slots.cg.calls[0].policies.shadow.cap_ms"
+            });
+    }
+
+    [Fact]
+    public void Compile_fails_when_shadow_cap_ms_exceeds_guardrails_hard_cap()
+    {
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<IdentityModule, IdentityArgs, int, int>(
+                moduleTypeId: "id",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: new IdentityModule())
+            .Build();
+
+        var bundle = ArtifactBundleJson.Parse("""
+        {
+          "base": {
+            "format_version": 1,
+            "artifact_id": "a1",
+            "flows": {
+              "f1": {
+                "slots": {
+                  "cg": {
+                    "calls": [
+                      {
+                        "call_id": "c1",
+                        "use": "id",
+                        "enabled": true,
+                        "args": {},
+                        "policies": { "shadow": { "sample_rate": 100, "cap_ms": 101 } }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "overlays": []
+        }
+        """);
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<int>(
+                flowId: "f1",
+                declaredSlotIds: ["cg"],
+                blueprint: static _ => new ValueTask<Outcome<int>>(Outcome<int>.Ok(0)))
+            .Build();
+
+        var provider = new TestGuardrailsProvider(new SlotGuardrails
+        {
+            Shape = SlotShape.Parallel<int, int>(),
+            SafetyBudgets = new SafetyBudgets { MaxTimeoutMsHard = 100 },
+        });
+
+        var result = PlanCompiler.Compile(bundle, registry, catalog, guardrailsProvider: provider);
+
+        Assert.True(result.HasErrors);
+        Assert.Contains(
+            result.Diagnostics,
+            d => d is
+            {
+                Severity: PlanDiagnosticSeverity.Error,
+                Code: "RK4403",
+                Path: "$.base.flows.f1.slots.cg.calls[0].policies.shadow.cap_ms"
             });
     }
 

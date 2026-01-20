@@ -140,6 +140,154 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
 
             var desiredTimeoutMs = (isShadow && shadow.TimeoutMs > 0) ? shadow.TimeoutMs : policy.TimeoutMs;
 
+            if (isShadow)
+            {
+                BulkheadLimiter? shadowSlotBulkheadLimiter = null;
+                BulkheadLimiter? shadowLimitBulkheadLimiter = null;
+
+                if (plan.MaxConcurrency > 0)
+                {
+                    bulkheads ??= _exec.Bulkheads;
+
+                    slotBulkheadLimiter ??= bulkheads.GetOrAdd(
+                        slotBulkheadKey ??= string.Concat("slot:", _slotId),
+                        plan.MaxConcurrency);
+
+                    shadowSlotBulkheadLimiter = slotBulkheadLimiter;
+
+                    var limitKey = policy.Bulkhead.LimitKey;
+                    if (limitKey is not null)
+                    {
+                        BulkheadLimiter limitBulkheadLimiter;
+
+                        if (firstLimitKey is not null && string.Equals(limitKey, firstLimitKey, StringComparison.Ordinal))
+                        {
+                            limitBulkheadLimiter = firstLimitBulkheadLimiter!;
+                        }
+                        else if (limitKeyToLimiter is not null && limitKeyToLimiter.TryGetValue(limitKey, out limitBulkheadLimiter))
+                        {
+                        }
+                        else
+                        {
+                            limitBulkheadLimiter = bulkheads.GetOrAdd(string.Concat("limit:", limitKey), plan.MaxConcurrency);
+                            if (firstLimitKey is null)
+                            {
+                                firstLimitKey = limitKey;
+                                firstLimitBulkheadLimiter = limitBulkheadLimiter;
+                            }
+                            else
+                            {
+                                limitKeyToLimiter ??= new Dictionary<string, BulkheadLimiter>(StringComparer.Ordinal)
+                                {
+                                    { firstLimitKey, firstLimitBulkheadLimiter! },
+                                };
+                                limitKeyToLimiter.Add(limitKey, limitBulkheadLimiter);
+                            }
+                        }
+
+                        shadowLimitBulkheadLimiter = limitBulkheadLimiter;
+                    }
+                }
+
+                var shadowStartTimestamp = time.GetTimestamp();
+
+                var ctsPool = CancellationTokenSourcePool.Create(_flow.TimeProvider);
+                var shadowCts = ctsPool.Get(Timeout.InfiniteTimeSpan);
+                CancellationTokenRegistration shadowFlowCancellationRegistration = default;
+
+                try
+                {
+                    if (_flow.CancellationToken.CanBeCanceled)
+                    {
+                        shadowFlowCancellationRegistration = _flow.CancellationToken.UnsafeRegister(
+                            static cts => ((CancellationTokenSource)cts!).Cancel(),
+                            shadowCts);
+                    }
+
+                    var shadowFlow = new FlowContext(
+                        services: _flow.Services,
+                        cancellationToken: shadowCts.Token,
+                        deadline: _flow.Deadline,
+                        timeProvider: _flow.TimeProvider,
+                        slotPlans: _flow.SlotPlans)
+                    {
+                        Sink = _flow.Sink,
+                    };
+
+                    var shadowOutcomeTask = ExecuteWithRetryAsync(
+                        sink,
+                        _flowId,
+                        _slotId,
+                        callId,
+                        moduleTypeId,
+                        call,
+                        input,
+                        shadowFlow,
+                        _modules,
+                        policy,
+                        desiredTimeoutMs,
+                        remainingMs,
+                        shadowSlotBulkheadLimiter,
+                        shadowLimitBulkheadLimiter,
+                        time);
+
+                    if (shadowOutcomeTask.IsCompletedSuccessfully)
+                    {
+                        shadowFlowCancellationRegistration.Dispose();
+                        ctsPool.Return(shadowCts);
+
+                        results[i] = new CallOutcome<TOut>(
+                            callId,
+                            moduleTypeId,
+                            latencyMs: (int)time.GetElapsedTime(shadowStartTimestamp).TotalMilliseconds,
+                            shadowOutcomeTask.Result);
+                        continue;
+                    }
+
+                    var shadowTask = shadowOutcomeTask.AsTask();
+
+                    if (shadow.Join == ShadowJoinMode.FlowEnd)
+                    {
+                        _exec.Shadows.Register(shadowTask, shadowCts, shadowFlowCancellationRegistration, shadow.CapMs);
+
+                        results[i] = new CallOutcome<TOut>(
+                            callId,
+                            moduleTypeId,
+                            latencyMs: 0,
+                            Outcome<TOut>.Skipped(ShadowExecution.DeferredCode));
+                        continue;
+                    }
+
+                    pending ??= new ValueTask[calls.Length];
+                    pending[pendingCount++] = AwaitJoinAndSetShadowAsync(
+                        results,
+                        index: i,
+                        callId,
+                        moduleTypeId,
+                        shadowStartTimestamp,
+                        shadowTask,
+                        shadowCts,
+                        shadowFlowCancellationRegistration,
+                        shadow.CapMs,
+                        _exec,
+                        _flow,
+                        time);
+                    continue;
+                }
+                catch
+                {
+                    shadowFlowCancellationRegistration.Dispose();
+                    ctsPool.Return(shadowCts);
+
+                    results[i] = new CallOutcome<TOut>(
+                        callId,
+                        moduleTypeId,
+                        latencyMs: 0,
+                        Outcome<TOut>.Skipped(ErrorCodes.UnhandledException));
+                    continue;
+                }
+            }
+
             var memoKey = (string?)null;
             var storeCompletedMemo = false;
 
@@ -340,6 +488,39 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             TimeProvider time)
         {
             var outcome = await outcomeTask.ConfigureAwait(false);
+            results[index] = new CallOutcome<TOut>(
+                callId,
+                moduleTypeId,
+                latencyMs: (int)time.GetElapsedTime(startTimestamp).TotalMilliseconds,
+                outcome);
+        }
+
+        static async ValueTask AwaitJoinAndSetShadowAsync(
+            CallOutcome<TOut>[] results,
+            int index,
+            string callId,
+            string moduleTypeId,
+            long startTimestamp,
+            Task<Outcome<TOut>> shadowTask,
+            CancellationTokenSource shadowCts,
+            CancellationTokenRegistration shadowFlowCancellationRegistration,
+            int capMs,
+            FlowExecution exec,
+            FlowContext flow,
+            TimeProvider time)
+        {
+            await exec.Shadows.JoinOneAsync(shadowTask, shadowCts, shadowFlowCancellationRegistration, capMs, flow).ConfigureAwait(false);
+
+            Outcome<TOut> outcome;
+            try
+            {
+                outcome = await shadowTask.ConfigureAwait(false);
+            }
+            catch
+            {
+                outcome = Outcome<TOut>.Fail(ErrorCodes.UnhandledException);
+            }
+
             results[index] = new CallOutcome<TOut>(
                 callId,
                 moduleTypeId,
