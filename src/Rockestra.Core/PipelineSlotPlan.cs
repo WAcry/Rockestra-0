@@ -7,7 +7,7 @@ public static class PipelineSlotPlan
             slotId,
             maxConcurrency,
             stepCount: 0,
-            executor: static (input, _, _, _) => new ValueTask<Outcome<TStart>>(Outcome<TStart>.Ok(input)),
+            executor: static (_, input, _, _, _) => new ValueTask<Outcome<TStart>>(Outcome<TStart>.Ok(input)),
             stepsTail: null);
 
     public readonly struct Builder<TStart, TCurrent>
@@ -62,8 +62,9 @@ public static class PipelineSlotPlan
                 slotId,
                 slotMaxConcurrency,
                 _stepCount + 1,
-                (input, flow, modules, exec) => ExecuteRequiredAsync<TStart, TCurrent, TArgs, TNext>(
+                (flowId, input, flow, modules, exec) => ExecuteRequiredAsync<TStart, TCurrent, TArgs, TNext>(
                     prev,
+                    flowId,
                     slotId,
                     slotMaxConcurrency,
                     stepId,
@@ -99,8 +100,9 @@ public static class PipelineSlotPlan
                 slotId,
                 slotMaxConcurrency,
                 _stepCount + 1,
-                (input, flow, modules, exec) => ExecuteOptionalAsync(
+                (flowId, input, flow, modules, exec) => ExecuteOptionalAsync(
                     prev,
+                    flowId,
                     slotId,
                     slotMaxConcurrency,
                     stepId,
@@ -164,6 +166,7 @@ public static class PipelineSlotPlan
 
     private static ValueTask<Outcome<TNext>> ExecuteRequiredAsync<TStart, TCurrent, TArgs, TNext>(
         PipelineExecutor<TStart, TCurrent> prev,
+        string flowId,
         string slotId,
         int slotMaxConcurrency,
         string stepId,
@@ -176,7 +179,7 @@ public static class PipelineSlotPlan
         FlowExecution exec)
         where TArgs : notnull
     {
-        var prevTask = prev(input, flow, modules, exec);
+        var prevTask = prev(flowId, input, flow, modules, exec);
 
         if (prevTask.IsCompletedSuccessfully)
         {
@@ -187,6 +190,7 @@ public static class PipelineSlotPlan
             }
 
             return ExecuteStepAsync<TArgs, TCurrent, TNext>(
+                flowId,
                 slotId,
                 slotMaxConcurrency,
                 stepId,
@@ -200,10 +204,11 @@ public static class PipelineSlotPlan
                 exec);
         }
 
-        return AwaitPrevAndExecuteAsync(prevTask, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, flow, modules, exec);
+        return AwaitPrevAndExecuteAsync(prevTask, flowId, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, flow, modules, exec);
 
         static async ValueTask<Outcome<TNext>> AwaitPrevAndExecuteAsync(
             ValueTask<Outcome<TCurrent>> prevTask,
+            string flowId,
             string slotId,
             int slotMaxConcurrency,
             string stepId,
@@ -221,6 +226,7 @@ public static class PipelineSlotPlan
             }
 
             return await ExecuteStepAsync<TArgs, TCurrent, TNext>(
+                    flowId,
                     slotId,
                     slotMaxConcurrency,
                     stepId,
@@ -238,6 +244,7 @@ public static class PipelineSlotPlan
 
     private static ValueTask<Outcome<TCurrent>> ExecuteOptionalAsync<TStart, TCurrent, TArgs>(
         PipelineExecutor<TStart, TCurrent> prev,
+        string flowId,
         string slotId,
         int slotMaxConcurrency,
         string stepId,
@@ -251,7 +258,7 @@ public static class PipelineSlotPlan
         FlowExecution exec)
         where TArgs : notnull
     {
-        var prevTask = prev(input, flow, modules, exec);
+        var prevTask = prev(flowId, input, flow, modules, exec);
 
         if (prevTask.IsCompletedSuccessfully)
         {
@@ -262,6 +269,7 @@ public static class PipelineSlotPlan
             }
 
             return ExecuteStepAsync<TArgs, TCurrent, TCurrent>(
+                flowId,
                 slotId,
                 slotMaxConcurrency,
                 stepId,
@@ -275,11 +283,12 @@ public static class PipelineSlotPlan
                 exec);
         }
 
-        return AwaitPrevAndExecuteAsync(prevTask, enabled, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, flow, modules, exec);
+        return AwaitPrevAndExecuteAsync(prevTask, enabled, flowId, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, flow, modules, exec);
 
         static async ValueTask<Outcome<TCurrent>> AwaitPrevAndExecuteAsync(
             ValueTask<Outcome<TCurrent>> prevTask,
             bool enabled,
+            string flowId,
             string slotId,
             int slotMaxConcurrency,
             string stepId,
@@ -297,6 +306,7 @@ public static class PipelineSlotPlan
             }
 
             return await ExecuteStepAsync<TArgs, TCurrent, TCurrent>(
+                    flowId,
                     slotId,
                     slotMaxConcurrency,
                     stepId,
@@ -313,6 +323,7 @@ public static class PipelineSlotPlan
     }
 
     private static ValueTask<Outcome<TOut>> ExecuteStepAsync<TArgs, TIn, TOut>(
+        string flowId,
         string slotId,
         int slotMaxConcurrency,
         string stepId,
@@ -386,7 +397,7 @@ public static class PipelineSlotPlan
                     return new ValueTask<Outcome<TOut>>(memoTask);
                 }
 
-                return ExecuteAndSetMemoAsync(memoTcs!, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs);
+                return ExecuteAndSetMemoAsync(memoTcs!, flowId, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs);
             }
 
             if (exec.Memo.TryGetCompletedTask<TOut>(memoKey, out var completedTask))
@@ -394,7 +405,7 @@ public static class PipelineSlotPlan
                 return new ValueTask<Outcome<TOut>>(completedTask);
             }
 
-            var outcomeTask = ExecuteCoreWithRetryAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs);
+            var outcomeTask = ExecuteCoreWithRetryAsync<TArgs, TIn, TOut>(flowId, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs);
             if (outcomeTask.IsCompletedSuccessfully)
             {
                 var outcome = outcomeTask.Result;
@@ -405,11 +416,12 @@ public static class PipelineSlotPlan
             return ExecuteAndStoreCompletedMemoAsync(outcomeTask, exec.Memo, memoKey);
         }
 
-        return ExecuteCoreWithRetryAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs);
+        return ExecuteCoreWithRetryAsync<TArgs, TIn, TOut>(flowId, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs);
     }
 
     private static async ValueTask<Outcome<TOut>> ExecuteAndSetMemoAsync<TArgs, TIn, TOut>(
         TaskCompletionSource<Outcome<TOut>> memoTcs,
+        string flowId,
         string slotId,
         int slotMaxConcurrency,
         string stepId,
@@ -424,7 +436,7 @@ public static class PipelineSlotPlan
         int remainingMs)
         where TArgs : notnull
     {
-        var outcome = await ExecuteCoreWithRetryAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs)
+        var outcome = await ExecuteCoreWithRetryAsync<TArgs, TIn, TOut>(flowId, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs)
             .ConfigureAwait(false);
         memoTcs.TrySetResult(outcome);
         return outcome;
@@ -441,6 +453,7 @@ public static class PipelineSlotPlan
     }
 
     private static ValueTask<Outcome<TOut>> ExecuteCoreWithRetryAsync<TArgs, TIn, TOut>(
+        string flowId,
         string slotId,
         int slotMaxConcurrency,
         string stepId,
@@ -463,6 +476,7 @@ public static class PipelineSlotPlan
             {
                 return ExecuteCoreWithRetryAndHedgeAsync<TArgs, TIn, TOut>(
                     sink,
+                    flowId,
                     slotId,
                     slotMaxConcurrency,
                     stepId,
@@ -479,6 +493,7 @@ public static class PipelineSlotPlan
 
             return ExecuteCoreWithHedgeAsync<TArgs, TIn, TOut>(
                 sink,
+                flowId,
                 slotId,
                 slotMaxConcurrency,
                 stepId,
@@ -502,20 +517,20 @@ public static class PipelineSlotPlan
         var attempt = 1;
         if (sink is not null)
         {
-            var started = new AttemptStarted(flowId: null, slotId, callId: null, stepId, moduleTypeId, attempt, AttemptKind.Initial);
+            var started = new AttemptStarted(flowId, slotId, callId: null, stepId, moduleTypeId, attempt, AttemptKind.Initial);
             sink.Write(in started);
         }
 
         var task = ExecuteCoreAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs);
         if (!task.IsCompletedSuccessfully)
         {
-            return AwaitRetryAsync(sink, task, attempt, maxAttempts, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec);
+            return AwaitRetryAsync(sink, flowId, task, attempt, maxAttempts, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec);
         }
 
         var outcome = task.Result;
         if (sink is not null)
         {
-            var completed = new AttemptCompleted(flowId: null, slotId, callId: null, stepId, moduleTypeId, attempt, AttemptKind.Initial, outcome.Kind, outcome.Code);
+            var completed = new AttemptCompleted(flowId, slotId, callId: null, stepId, moduleTypeId, attempt, AttemptKind.Initial, outcome.Kind, outcome.Code);
             sink.Write(in completed);
         }
 
@@ -523,7 +538,7 @@ public static class PipelineSlotPlan
         {
             if (sink is not null)
             {
-                var winner = new WinnerChosen(flowId: null, slotId, callId: null, stepId, moduleTypeId, winnerAttemptOrdinal: attempt);
+                var winner = new WinnerChosen(flowId, slotId, callId: null, stepId, moduleTypeId, winnerAttemptOrdinal: attempt);
                 sink.Write(in winner);
             }
 
@@ -537,7 +552,7 @@ public static class PipelineSlotPlan
             {
                 if (sink is not null)
                 {
-                    var winner = new WinnerChosen(flowId: null, slotId, callId: null, stepId, moduleTypeId, winnerAttemptOrdinal: attempt);
+                    var winner = new WinnerChosen(flowId, slotId, callId: null, stepId, moduleTypeId, winnerAttemptOrdinal: attempt);
                     sink.Write(in winner);
                 }
 
@@ -547,20 +562,20 @@ public static class PipelineSlotPlan
             attempt++;
             if (sink is not null)
             {
-                var started = new AttemptStarted(flowId: null, slotId, callId: null, stepId, moduleTypeId, attempt, AttemptKind.Retry);
+                var started = new AttemptStarted(flowId, slotId, callId: null, stepId, moduleTypeId, attempt, AttemptKind.Retry);
                 sink.Write(in started);
             }
 
             task = ExecuteCoreAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs);
             if (!task.IsCompletedSuccessfully)
             {
-                return AwaitRetryAsync(sink, task, attempt, maxAttempts, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec);
+                return AwaitRetryAsync(sink, flowId, task, attempt, maxAttempts, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec);
             }
 
             outcome = task.Result;
             if (sink is not null)
             {
-                var completed = new AttemptCompleted(flowId: null, slotId, callId: null, stepId, moduleTypeId, attempt, AttemptKind.Retry, outcome.Kind, outcome.Code);
+                var completed = new AttemptCompleted(flowId, slotId, callId: null, stepId, moduleTypeId, attempt, AttemptKind.Retry, outcome.Kind, outcome.Code);
                 sink.Write(in completed);
             }
 
@@ -568,7 +583,7 @@ public static class PipelineSlotPlan
             {
                 if (sink is not null)
                 {
-                    var winner = new WinnerChosen(flowId: null, slotId, callId: null, stepId, moduleTypeId, winnerAttemptOrdinal: attempt);
+                    var winner = new WinnerChosen(flowId, slotId, callId: null, stepId, moduleTypeId, winnerAttemptOrdinal: attempt);
                     sink.Write(in winner);
                 }
 
@@ -578,6 +593,7 @@ public static class PipelineSlotPlan
 
         static async ValueTask<Outcome<TOut>> AwaitRetryAsync(
             IRockestraSink? sink,
+            string flowId,
             ValueTask<Outcome<TOut>> task,
             int attempt,
             int maxAttempts,
@@ -597,7 +613,7 @@ public static class PipelineSlotPlan
             if (sink is not null)
             {
                 var attemptKind = attempt == 1 ? AttemptKind.Initial : AttemptKind.Retry;
-                var completed = new AttemptCompleted(flowId: null, slotId, callId: null, stepId, moduleTypeId, attempt, attemptKind, outcome.Kind, outcome.Code);
+                var completed = new AttemptCompleted(flowId, slotId, callId: null, stepId, moduleTypeId, attempt, attemptKind, outcome.Kind, outcome.Code);
                 sink.Write(in completed);
             }
 
@@ -607,7 +623,7 @@ public static class PipelineSlotPlan
                 {
                     if (sink is not null)
                     {
-                        var winner = new WinnerChosen(flowId: null, slotId, callId: null, stepId, moduleTypeId, winnerAttemptOrdinal: attempt);
+                        var winner = new WinnerChosen(flowId, slotId, callId: null, stepId, moduleTypeId, winnerAttemptOrdinal: attempt);
                         sink.Write(in winner);
                     }
 
@@ -619,7 +635,7 @@ public static class PipelineSlotPlan
                 {
                     if (sink is not null)
                     {
-                        var winner = new WinnerChosen(flowId: null, slotId, callId: null, stepId, moduleTypeId, winnerAttemptOrdinal: attempt);
+                        var winner = new WinnerChosen(flowId, slotId, callId: null, stepId, moduleTypeId, winnerAttemptOrdinal: attempt);
                         sink.Write(in winner);
                     }
 
@@ -629,14 +645,14 @@ public static class PipelineSlotPlan
                 attempt++;
                 if (sink is not null)
                 {
-                    var started = new AttemptStarted(flowId: null, slotId, callId: null, stepId, moduleTypeId, attempt, AttemptKind.Retry);
+                    var started = new AttemptStarted(flowId, slotId, callId: null, stepId, moduleTypeId, attempt, AttemptKind.Retry);
                     sink.Write(in started);
                 }
                 outcome = await ExecuteCoreAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs)
                     .ConfigureAwait(false);
                 if (sink is not null)
                 {
-                    var completed = new AttemptCompleted(flowId: null, slotId, callId: null, stepId, moduleTypeId, attempt, AttemptKind.Retry, outcome.Kind, outcome.Code);
+                    var completed = new AttemptCompleted(flowId, slotId, callId: null, stepId, moduleTypeId, attempt, AttemptKind.Retry, outcome.Kind, outcome.Code);
                     sink.Write(in completed);
                 }
             }
@@ -645,6 +661,7 @@ public static class PipelineSlotPlan
 
     private static ValueTask<Outcome<TOut>> ExecuteCoreWithRetryAndHedgeAsync<TArgs, TIn, TOut>(
         IRockestraSink? sink,
+        string flowId,
         string slotId,
         int slotMaxConcurrency,
         string stepId,
@@ -665,7 +682,7 @@ public static class PipelineSlotPlan
 
         if (sink is not null)
         {
-            var started = new AttemptStarted(flowId: null, slotId, callId: null, stepId, moduleTypeId, attemptOrdinal: 1, AttemptKind.Initial);
+            var started = new AttemptStarted(flowId, slotId, callId: null, stepId, moduleTypeId, attemptOrdinal: 1, AttemptKind.Initial);
             sink.Write(in started);
         }
 
@@ -686,6 +703,7 @@ public static class PipelineSlotPlan
 
         return AwaitAttemptsAsync(
             sink,
+            flowId,
             firstTask,
             firstAttemptCts,
             slotId,
@@ -705,6 +723,7 @@ public static class PipelineSlotPlan
 
         static async ValueTask<Outcome<TOut>> AwaitAttemptsAsync(
             IRockestraSink? sink,
+            string flowId,
             Task<Outcome<TOut>> firstTask,
             CancellationTokenSource? firstAttemptCts,
             string slotId,
@@ -765,10 +784,10 @@ public static class PipelineSlotPlan
                             var newAttemptOrdinal = attemptsLaunched + 1;
                             if (sink is not null)
                             {
-                                var hedgeTriggered = new HedgeTriggered(flowId: null, slotId, callId: null, stepId, moduleTypeId, newAttemptOrdinal, delayMs);
+                                var hedgeTriggered = new HedgeTriggered(flowId, slotId, callId: null, stepId, moduleTypeId, newAttemptOrdinal, delayMs);
                                 sink.Write(in hedgeTriggered);
 
-                                var started = new AttemptStarted(flowId: null, slotId, callId: null, stepId, moduleTypeId, newAttemptOrdinal, AttemptKind.Hedge);
+                                var started = new AttemptStarted(flowId, slotId, callId: null, stepId, moduleTypeId, newAttemptOrdinal, AttemptKind.Hedge);
                                 sink.Write(in started);
                             }
 
@@ -820,7 +839,7 @@ public static class PipelineSlotPlan
 
                 if (sink is not null)
                 {
-                    var completed = new AttemptCompleted(flowId: null, slotId, callId: null, stepId, moduleTypeId, attemptOrdinal, attemptKind, outcome.Kind, outcome.Code);
+                    var completed = new AttemptCompleted(flowId, slotId, callId: null, stepId, moduleTypeId, attemptOrdinal, attemptKind, outcome.Kind, outcome.Code);
                     sink.Write(in completed);
                 }
 
@@ -828,7 +847,7 @@ public static class PipelineSlotPlan
                 {
                     if (sink is not null)
                     {
-                        var winner = new WinnerChosen(flowId: null, slotId, callId: null, stepId, moduleTypeId, winnerAttemptOrdinal: attemptOrdinal);
+                        var winner = new WinnerChosen(flowId, slotId, callId: null, stepId, moduleTypeId, winnerAttemptOrdinal: attemptOrdinal);
                         sink.Write(in winner);
                     }
 
@@ -867,7 +886,7 @@ public static class PipelineSlotPlan
                         var newAttemptOrdinal = attemptsLaunched + 1;
                         if (sink is not null)
                         {
-                            var started = new AttemptStarted(flowId: null, slotId, callId: null, stepId, moduleTypeId, newAttemptOrdinal, AttemptKind.Retry);
+                            var started = new AttemptStarted(flowId, slotId, callId: null, stepId, moduleTypeId, newAttemptOrdinal, AttemptKind.Retry);
                             sink.Write(in started);
                         }
 
@@ -902,7 +921,7 @@ public static class PipelineSlotPlan
 
             if (sink is not null && lastCompletedAttemptOrdinal != 0)
             {
-                var winner = new WinnerChosen(flowId: null, slotId, callId: null, stepId, moduleTypeId, winnerAttemptOrdinal: lastCompletedAttemptOrdinal);
+                var winner = new WinnerChosen(flowId, slotId, callId: null, stepId, moduleTypeId, winnerAttemptOrdinal: lastCompletedAttemptOrdinal);
                 sink.Write(in winner);
             }
 
@@ -968,6 +987,7 @@ public static class PipelineSlotPlan
 
     private static ValueTask<Outcome<TOut>> ExecuteCoreWithHedgeAsync<TArgs, TIn, TOut>(
         IRockestraSink? sink,
+        string flowId,
         string slotId,
         int slotMaxConcurrency,
         string stepId,
@@ -987,7 +1007,7 @@ public static class PipelineSlotPlan
 
         if (sink is not null)
         {
-            var started = new AttemptStarted(flowId: null, slotId, callId: null, stepId, moduleTypeId, attemptOrdinal: 1, AttemptKind.Initial);
+            var started = new AttemptStarted(flowId, slotId, callId: null, stepId, moduleTypeId, attemptOrdinal: 1, AttemptKind.Initial);
             sink.Write(in started);
         }
 
@@ -1015,10 +1035,10 @@ public static class PipelineSlotPlan
             }
             if (sink is not null)
             {
-                var completed = new AttemptCompleted(flowId: null, slotId, callId: null, stepId, moduleTypeId, attemptOrdinal: 1, AttemptKind.Initial, outcome.Kind, outcome.Code);
+                var completed = new AttemptCompleted(flowId, slotId, callId: null, stepId, moduleTypeId, attemptOrdinal: 1, AttemptKind.Initial, outcome.Kind, outcome.Code);
                 sink.Write(in completed);
 
-                var winner = new WinnerChosen(flowId: null, slotId, callId: null, stepId, moduleTypeId, winnerAttemptOrdinal: 1);
+                var winner = new WinnerChosen(flowId, slotId, callId: null, stepId, moduleTypeId, winnerAttemptOrdinal: 1);
                 sink.Write(in winner);
             }
 
@@ -1063,10 +1083,10 @@ public static class PipelineSlotPlan
                             var newAttemptOrdinal = hedgesStarted + 2;
                             if (sink is not null)
                             {
-                                var hedgeTriggered = new HedgeTriggered(flowId: null, slotId, callId: null, stepId, moduleTypeId, newAttemptOrdinal, delayMs);
+                                var hedgeTriggered = new HedgeTriggered(flowId, slotId, callId: null, stepId, moduleTypeId, newAttemptOrdinal, delayMs);
                                 sink.Write(in hedgeTriggered);
 
-                                var started = new AttemptStarted(flowId: null, slotId, callId: null, stepId, moduleTypeId, newAttemptOrdinal, AttemptKind.Hedge);
+                                var started = new AttemptStarted(flowId, slotId, callId: null, stepId, moduleTypeId, newAttemptOrdinal, AttemptKind.Hedge);
                                 sink.Write(in started);
                             }
 
@@ -1115,7 +1135,7 @@ public static class PipelineSlotPlan
 
                 if (sink is not null)
                 {
-                    var completed = new AttemptCompleted(flowId: null, slotId, callId: null, stepId, moduleTypeId, attemptOrdinal, attemptKind, outcome.Kind, outcome.Code);
+                    var completed = new AttemptCompleted(flowId, slotId, callId: null, stepId, moduleTypeId, attemptOrdinal, attemptKind, outcome.Kind, outcome.Code);
                     sink.Write(in completed);
                 }
 
@@ -1123,7 +1143,7 @@ public static class PipelineSlotPlan
                 {
                     if (sink is not null)
                     {
-                        var winner = new WinnerChosen(flowId: null, slotId, callId: null, stepId, moduleTypeId, winnerAttemptOrdinal: attemptOrdinal);
+                        var winner = new WinnerChosen(flowId, slotId, callId: null, stepId, moduleTypeId, winnerAttemptOrdinal: attemptOrdinal);
                         sink.Write(in winner);
                     }
 
@@ -1151,7 +1171,7 @@ public static class PipelineSlotPlan
             delayCts.Cancel();
             if (sink is not null && lastCompletedAttemptOrdinal != 0)
             {
-                var winner = new WinnerChosen(flowId: null, slotId, callId: null, stepId, moduleTypeId, winnerAttemptOrdinal: lastCompletedAttemptOrdinal);
+                var winner = new WinnerChosen(flowId, slotId, callId: null, stepId, moduleTypeId, winnerAttemptOrdinal: lastCompletedAttemptOrdinal);
                 sink.Write(in winner);
             }
 
@@ -1602,11 +1622,11 @@ public sealed class PipelineSlotPlan<TStart, TEnd> : ISlotPlan
 
     public ReadOnlySpan<PipelineStepInfo> Steps => _steps;
 
-    internal ValueTask<Outcome<TEnd>> ExecuteAsync(TStart input, FlowContext flow, ModuleCatalog modules, FlowExecution exec)
-        => _executor(input, flow, modules, exec);
+    internal ValueTask<Outcome<TEnd>> ExecuteAsync(string flowId, TStart input, FlowContext flow, ModuleCatalog modules, FlowExecution exec)
+        => _executor(flowId, input, flow, modules, exec);
 }
 
-internal delegate ValueTask<Outcome<TOut>> PipelineExecutor<in TIn, TOut>(TIn input, FlowContext flow, ModuleCatalog modules, FlowExecution exec);
+internal delegate ValueTask<Outcome<TOut>> PipelineExecutor<in TIn, TOut>(string flowId, TIn input, FlowContext flow, ModuleCatalog modules, FlowExecution exec);
 
 internal static class OutcomeMapper
 {

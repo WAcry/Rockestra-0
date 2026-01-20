@@ -1382,6 +1382,6 @@ public readonly struct PipelineSlotInvoker<TStart, TEnd>
 
         _guardrails?.EnsureMaxCallsHard(plan.StepCount);
 
-        return plan.ExecuteAsync(input, _flow, _modules, _exec);
+        return plan.ExecuteAsync(_flowId, input, _flow, _modules, _exec);
     }
 }

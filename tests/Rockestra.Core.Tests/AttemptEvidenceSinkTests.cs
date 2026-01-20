@@ -468,6 +468,25 @@ public sealed class AttemptEvidenceSinkTests
         Assert.True(hasRetry);
         Assert.True(hasHedge);
 
+        var completedCount = 0;
+        for (var i = 0; i < snapshot.Length; i++)
+        {
+            if (snapshot[i] is not AttemptCompleted completed)
+            {
+                continue;
+            }
+
+            if (completed.CallId != "c1")
+            {
+                continue;
+            }
+
+            Assert.Equal("f1", completed.FlowId);
+            completedCount++;
+        }
+
+        Assert.True(completedCount > 0);
+
         var hedgeCount = 0;
         for (var i = 0; i < snapshot.Length; i++)
         {
@@ -646,6 +665,137 @@ public sealed class AttemptEvidenceSinkTests
 
         Assert.Equal(1, winnerCount);
         Assert.Equal(2, winnerOrdinal);
+    }
+
+    [Fact]
+    public async Task PipelineSlot_retry_policy_initial_ok_emits_flow_id_via_sink()
+    {
+        var module = new ControlledAsyncModule();
+        var sink = new TestSink();
+
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<ControlledAsyncModule, IdentityArgs, int, int>(
+                moduleTypeId: "ctrl",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: module)
+            .Build();
+
+        var policy = new CallPolicy(
+            timeoutMs: 0,
+            gate: default,
+            bulkhead: default,
+            memo: default,
+            retry: new RetryPolicy(maxAttempts: 2, on: RetryOn.Fail));
+
+        var slotPlans = new PlanInstanceBuilder()
+            .Add(
+                flowId: "f1",
+                slotPlan: PipelineSlotPlan
+                    .Create<int>(slotId: "pipe")
+                    .Step<IdentityArgs, int>("s1", moduleTypeId: "ctrl", args: new IdentityArgs(), policy: policy)
+                    .Build())
+            .Build();
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<int>(
+                flowId: "f1",
+                async ctx =>
+                {
+                    var outcome = await ctx.Slot("pipe")
+                        .Pipeline<int, int>()
+                        .Invoke(7);
+
+                    return outcome;
+                })
+            .Build();
+
+        var host = new FlowHost(registry, catalog);
+
+        var flow = new FlowContext(
+            services: new EmptyServiceProvider(),
+            cancellationToken: CancellationToken.None,
+            deadline: DateTimeOffset.UtcNow.AddSeconds(10),
+            timeProvider: TimeProvider.System,
+            slotPlans)
+        {
+            Sink = sink,
+        };
+
+        var executeTask = host.ExecuteAsync<int>("f1", flow).AsTask();
+
+        await module.WaitForExecutionsAsync(1).WaitAsync(TimeSpan.FromSeconds(5));
+        module.CompleteOk(index: 0, value: 123);
+
+        var outcome = await executeTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(OutcomeKind.Ok, outcome.Kind);
+        Assert.Equal(123, outcome.Value);
+
+        var snapshot = sink.GetSnapshot();
+
+        var startedCount = 0;
+        for (var i = 0; i < snapshot.Length; i++)
+        {
+            if (snapshot[i] is not AttemptStarted started)
+            {
+                continue;
+            }
+
+            if (started.StepId != "s1")
+            {
+                continue;
+            }
+
+            Assert.Equal("f1", started.FlowId);
+            Assert.Equal(AttemptKind.Initial, started.AttemptKind);
+            Assert.Equal(1, started.AttemptOrdinal);
+            startedCount++;
+        }
+
+        Assert.Equal(1, startedCount);
+
+        var completedCount = 0;
+        for (var i = 0; i < snapshot.Length; i++)
+        {
+            if (snapshot[i] is not AttemptCompleted completed)
+            {
+                continue;
+            }
+
+            if (completed.StepId != "s1")
+            {
+                continue;
+            }
+
+            Assert.Equal("f1", completed.FlowId);
+            Assert.Equal(AttemptKind.Initial, completed.AttemptKind);
+            Assert.Equal(1, completed.AttemptOrdinal);
+            Assert.Equal(OutcomeKind.Ok, completed.OutcomeKind);
+            completedCount++;
+        }
+
+        Assert.Equal(1, completedCount);
+
+        var winnerCount = 0;
+        for (var i = 0; i < snapshot.Length; i++)
+        {
+            if (snapshot[i] is not WinnerChosen winner)
+            {
+                continue;
+            }
+
+            if (winner.StepId != "s1")
+            {
+                continue;
+            }
+
+            Assert.Equal("f1", winner.FlowId);
+            Assert.Equal(1, winner.WinnerAttemptOrdinal);
+            winnerCount++;
+        }
+
+        Assert.Equal(1, winnerCount);
     }
 
     [Fact]
@@ -851,6 +1001,7 @@ public sealed class AttemptEvidenceSinkTests
                 continue;
             }
 
+            Assert.Equal("f1", started.FlowId);
             startedCount++;
             hasRetry |= started.AttemptKind == AttemptKind.Retry;
             hasHedge |= started.AttemptKind == AttemptKind.Hedge;
@@ -873,6 +1024,7 @@ public sealed class AttemptEvidenceSinkTests
                 continue;
             }
 
+            Assert.Equal("f1", hedge.FlowId);
             hedgeCount++;
         }
 
@@ -892,6 +1044,7 @@ public sealed class AttemptEvidenceSinkTests
                 continue;
             }
 
+            Assert.Equal("f1", winner.FlowId);
             winnerCount++;
             winnerOrdinal = winner.WinnerAttemptOrdinal;
         }
