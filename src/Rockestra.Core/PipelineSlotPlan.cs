@@ -427,6 +427,22 @@ public static class PipelineSlotPlan
         int remainingMs)
         where TArgs : notnull
     {
+        if (policy.Hedge.IsEnabled)
+        {
+            return ExecuteCoreWithHedgeAsync<TArgs, TIn, TOut>(
+                slotId,
+                slotMaxConcurrency,
+                stepId,
+                moduleTypeId,
+                args,
+                policy,
+                input,
+                flow,
+                modules,
+                exec,
+                remainingMs);
+        }
+
         var maxAttempts = policy.Retry.MaxAttempts;
         if (maxAttempts <= 1)
         {
@@ -503,6 +519,272 @@ public static class PipelineSlotPlan
                 attempt++;
                 outcome = await ExecuteCoreAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, input, flow, modules, exec, remainingMs)
                     .ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static ValueTask<Outcome<TOut>> ExecuteCoreWithHedgeAsync<TArgs, TIn, TOut>(
+        string slotId,
+        int slotMaxConcurrency,
+        string stepId,
+        string moduleTypeId,
+        TArgs args,
+        CallPolicy policy,
+        TIn input,
+        FlowContext flow,
+        ModuleCatalog modules,
+        FlowExecution exec,
+        int remainingMs)
+        where TArgs : notnull
+    {
+        var maxHedges = policy.Hedge.MaxHedges;
+        var delayMs = policy.Hedge.DelayMs;
+
+        var (timeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(policy.TimeoutMs, remainingMs);
+        var (firstTask, firstAttemptCts) = StartHedgedAttempt(timeoutMs, timeoutCode);
+
+        if (firstTask.IsCompletedSuccessfully)
+        {
+            return new ValueTask<Outcome<TOut>>(firstTask.Result);
+        }
+
+        return AwaitHedgesAsync(firstTask, firstAttemptCts);
+
+        async ValueTask<Outcome<TOut>> AwaitHedgesAsync(Task<Outcome<TOut>> firstTask, CancellationTokenSource? firstAttemptCts)
+        {
+            var tasks = new List<Task<Outcome<TOut>>>(capacity: maxHedges + 1) { firstTask };
+            var ctss = new List<CancellationTokenSource?>(capacity: maxHedges + 1) { firstAttemptCts };
+
+            using var delayCts = new CancellationTokenSource();
+            var delayTask = Task.Delay(TimeSpan.FromMilliseconds(delayMs), flow.TimeProvider, delayCts.Token);
+
+            var hedgesStarted = 0;
+            var lastOutcome = default(Outcome<TOut>);
+
+            while (tasks.Count > 0)
+            {
+                Task<Outcome<TOut>> completedAttempt;
+
+                if (hedgesStarted < maxHedges && !flow.CancellationToken.IsCancellationRequested)
+                {
+                    var anyAttempt = Task.WhenAny(tasks);
+                    var completed = await Task.WhenAny(anyAttempt, delayTask).ConfigureAwait(false);
+                    if (completed == delayTask)
+                    {
+                        var remainingMs = GetRemainingBudgetMs(flow.TimeProvider, flow.Deadline);
+                        if (remainingMs > 0)
+                        {
+                            (timeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(policy.TimeoutMs, remainingMs);
+                            var (task, attemptCts) = StartHedgedAttempt(timeoutMs, timeoutCode);
+
+                            tasks.Add(task);
+                            ctss.Add(attemptCts);
+                            hedgesStarted++;
+                        }
+                        else
+                        {
+                            hedgesStarted = maxHedges;
+                        }
+
+                        if (hedgesStarted < maxHedges && !flow.CancellationToken.IsCancellationRequested)
+                        {
+                            delayTask = Task.Delay(TimeSpan.FromMilliseconds(delayMs), flow.TimeProvider, delayCts.Token);
+                        }
+
+                        continue;
+                    }
+
+                    completedAttempt = await anyAttempt.ConfigureAwait(false);
+                }
+                else
+                {
+                    completedAttempt = await Task.WhenAny(tasks).ConfigureAwait(false);
+                }
+
+                var outcome = await completedAttempt.ConfigureAwait(false);
+                lastOutcome = outcome;
+
+                if (outcome.IsOk)
+                {
+                    delayCts.Cancel();
+                    CancelOtherAttempts(tasks, ctss, completedAttempt);
+                    return outcome;
+                }
+
+                var index = tasks.IndexOf(completedAttempt);
+                if (index >= 0)
+                {
+                    tasks.RemoveAt(index);
+                    ctss.RemoveAt(index);
+                }
+            }
+
+            delayCts.Cancel();
+            return lastOutcome;
+        }
+
+        static void CancelOtherAttempts(
+            List<Task<Outcome<TOut>>> tasks,
+            List<CancellationTokenSource?> ctss,
+            Task<Outcome<TOut>> winner)
+        {
+            for (var i = 0; i < tasks.Count; i++)
+            {
+                if (ReferenceEquals(tasks[i], winner))
+                {
+                    continue;
+                }
+
+                var cts = ctss[i];
+                if (cts is null)
+                {
+                    continue;
+                }
+
+                TryCancelNoThrow(cts);
+            }
+        }
+
+        static void TryCancelNoThrow(CancellationTokenSource cts)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        (Task<Outcome<TOut>> Task, CancellationTokenSource? AttemptCts) StartHedgedAttempt(int timeoutMs, string timeoutCode)
+        {
+            BulkheadLimiter? slotBulkhead = null;
+            BulkheadLimiter? limitBulkhead = null;
+
+            if (slotMaxConcurrency > 0)
+            {
+                slotBulkhead = exec.Bulkheads.GetOrAdd($"slot:{slotId}", slotMaxConcurrency);
+                if (!slotBulkhead.TryAcquire())
+                {
+                    return (Task.FromResult(Outcome<TOut>.Rejected("bulkhead_rejected")), AttemptCts: null);
+                }
+
+                var limitKey = policy.Bulkhead.LimitKey;
+                if (limitKey is not null)
+                {
+                    limitBulkhead = exec.Bulkheads.GetOrAdd($"limit:{limitKey}", slotMaxConcurrency);
+                    if (!limitBulkhead.TryAcquire())
+                    {
+                        slotBulkhead.Release();
+                        return (Task.FromResult(Outcome<TOut>.Rejected("bulkhead_rejected")), AttemptCts: null);
+                    }
+                }
+            }
+
+            var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(flow.CancellationToken);
+
+            try
+            {
+                var entry = modules.Get<TArgs, TIn, TOut>(moduleTypeId);
+
+                var ctx = new ModuleContext<TArgs, TIn>(
+                    callId: stepId,
+                    moduleTypeId,
+                    args,
+                    input,
+                    flow,
+                    attemptCts.Token);
+
+                var task = entry.ExecuteAsync(ctx);
+                if (task.IsCompletedSuccessfully)
+                {
+                    attemptCts.Dispose();
+                    limitBulkhead?.Release();
+                    slotBulkhead?.Release();
+                    return (Task.FromResult(task.Result), AttemptCts: null);
+                }
+
+                return (AwaitWithTimeoutAsync(task, attemptCts, flow.TimeProvider, timeoutMs, timeoutCode, slotBulkhead, limitBulkhead).AsTask(), attemptCts);
+            }
+            catch (OperationCanceledException)
+            {
+                var isCanceled = attemptCts.IsCancellationRequested;
+                attemptCts.Dispose();
+                limitBulkhead?.Release();
+                slotBulkhead?.Release();
+
+                return (Task.FromResult(
+                    isCanceled
+                        ? Outcome<TOut>.Canceled()
+                        : Outcome<TOut>.Fail(ErrorCodes.UnexpectedCancellation)), AttemptCts: null);
+            }
+            catch (Exception)
+            {
+                attemptCts.Dispose();
+                limitBulkhead?.Release();
+                slotBulkhead?.Release();
+                return (Task.FromResult(Outcome<TOut>.Fail(ErrorCodes.UnhandledException)), AttemptCts: null);
+            }
+
+            static async ValueTask<Outcome<TOut>> AwaitWithTimeoutAsync(
+                ValueTask<Outcome<TOut>> task,
+                CancellationTokenSource attemptCts,
+                TimeProvider timeProvider,
+                int timeoutMs,
+                string timeoutCode,
+                BulkheadLimiter? slotBulkhead,
+                BulkheadLimiter? limitBulkhead)
+            {
+                var disposeAttemptCtsInFinally = true;
+                try
+                {
+                    var moduleTask = task.AsTask();
+                    var completed = await Task.WhenAny(
+                            moduleTask,
+                            Task.Delay(TimeSpan.FromMilliseconds(timeoutMs), timeProvider, CancellationToken.None))
+                        .ConfigureAwait(false);
+                    if (completed == moduleTask)
+                    {
+                        return await moduleTask.ConfigureAwait(false);
+                    }
+
+                    attemptCts.Cancel();
+                    disposeAttemptCtsInFinally = false;
+
+                    _ = moduleTask.ContinueWith(
+                        static (t, state) =>
+                        {
+                            if (t.IsFaulted)
+                            {
+                                _ = t.Exception;
+                            }
+
+                            ((CancellationTokenSource)state!).Dispose();
+                        },
+                        attemptCts,
+                        TaskContinuationOptions.ExecuteSynchronously);
+                    return Outcome<TOut>.Timeout(timeoutCode);
+                }
+                catch (OperationCanceledException)
+                {
+                    return attemptCts.IsCancellationRequested
+                        ? Outcome<TOut>.Canceled()
+                        : Outcome<TOut>.Fail(ErrorCodes.UnexpectedCancellation);
+                }
+                catch (Exception)
+                {
+                    return Outcome<TOut>.Fail(ErrorCodes.UnhandledException);
+                }
+                finally
+                {
+                    limitBulkhead?.Release();
+                    slotBulkhead?.Release();
+
+                    if (disposeAttemptCtsInFinally)
+                    {
+                        attemptCts.Dispose();
+                    }
+                }
             }
         }
     }

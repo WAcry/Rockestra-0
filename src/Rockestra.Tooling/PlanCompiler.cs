@@ -58,6 +58,7 @@ public static class PlanCompiler
     private const string CodeGuardrailsMaxConcurrencyHard = "RK4402";
     private const string CodeGuardrailsMaxTimeoutMsHard = "RK4403";
     private const string CodeGuardrailsModuleNotAllowed = "RK4404";
+    private const string CodeGuardrailsMaxHedgesHard = "RK4405";
     private const string CodeBulkheadLimitKeyRequiresSlotMaxConcurrency = "RK4501";
     private const string CodeBulkheadLimitKeyConflictingSlotMaxConcurrency = "RK4502";
 
@@ -791,6 +792,18 @@ public static class PlanCompiler
                 continue;
             }
 
+            if (policy.Hedge.IsEnabled &&
+                catalog.TryGetMetadata(moduleTypeId, out metadata) &&
+                metadata.Semantics == ModuleSemantics.AtMostOnce)
+            {
+                diagnostics.Add(new PlanDiagnostic(
+                    Severity: PlanDiagnosticSeverity.Error,
+                    Code: CodePoliciesBindingFailed,
+                    Message: $"Hedge is not allowed for AtMostOnce modules. call_id='{call.CallId}', module_type_id='{moduleTypeId}'.",
+                    Path: $"{policiesPath}.hedge"));
+                continue;
+            }
+
             if (!policy.HasTimeout && slotDefaultTimeoutMs != 0)
             {
                 policy = policy.WithTimeoutMs(slotDefaultTimeoutMs);
@@ -820,6 +833,17 @@ public static class PlanCompiler
                     Code: CodeGuardrailsMaxTimeoutMsHard,
                     Message: $"Call violates guardrails hard cap. timeout_ms={policy.TimeoutMs}, max_timeout_ms_hard={maxTimeoutMsHard.Value}. call_id='{call.CallId}', module_type_id='{moduleTypeId}'.",
                     Path: $"{policiesPath}.timeout_ms"));
+                continue;
+            }
+
+            var maxHedgesHard = guardrails?.SafetyBudgets?.MaxHedgesHard;
+            if (maxHedgesHard is not null && policy.Hedge.IsEnabled && policy.Hedge.MaxHedges > maxHedgesHard.Value)
+            {
+                diagnostics.Add(new PlanDiagnostic(
+                    Severity: PlanDiagnosticSeverity.Error,
+                    Code: CodeGuardrailsMaxHedgesHard,
+                    Message: $"Call violates guardrails hard cap. max_hedges={policy.Hedge.MaxHedges}, max_hedges_hard={maxHedgesHard.Value}. call_id='{call.CallId}', module_type_id='{moduleTypeId}'.",
+                    Path: $"{policiesPath}.hedge.max_hedges"));
                 continue;
             }
 
@@ -1116,6 +1140,18 @@ public static class PlanCompiler
                 continue;
             }
 
+            if (policy.Hedge.IsEnabled &&
+                catalog.TryGetMetadata(moduleTypeId, out metadata) &&
+                metadata.Semantics == ModuleSemantics.AtMostOnce)
+            {
+                diagnostics.Add(new PlanDiagnostic(
+                    Severity: PlanDiagnosticSeverity.Error,
+                    Code: CodePoliciesBindingFailed,
+                    Message: $"Hedge is not allowed for AtMostOnce modules. step_id='{step.StepId}', module_type_id='{moduleTypeId}'.",
+                    Path: $"{policiesPath}.hedge"));
+                continue;
+            }
+
             if (!policy.HasTimeout && slotDefaultTimeoutMs != 0)
             {
                 policy = policy.WithTimeoutMs(slotDefaultTimeoutMs);
@@ -1142,6 +1178,17 @@ public static class PlanCompiler
                     Code: CodeGuardrailsMaxTimeoutMsHard,
                     Message: $"Call violates guardrails hard cap. timeout_ms={policy.TimeoutMs}, max_timeout_ms_hard={maxTimeoutMsHard.Value}. step_id='{step.StepId}', module_type_id='{moduleTypeId}'.",
                     Path: $"{policiesPath}.timeout_ms"));
+                continue;
+            }
+
+            var maxHedgesHard = guardrails?.SafetyBudgets?.MaxHedgesHard;
+            if (maxHedgesHard is not null && policy.Hedge.IsEnabled && policy.Hedge.MaxHedges > maxHedgesHard.Value)
+            {
+                diagnostics.Add(new PlanDiagnostic(
+                    Severity: PlanDiagnosticSeverity.Error,
+                    Code: CodeGuardrailsMaxHedgesHard,
+                    Message: $"Call violates guardrails hard cap. max_hedges={policy.Hedge.MaxHedges}, max_hedges_hard={maxHedgesHard.Value}. step_id='{step.StepId}', module_type_id='{moduleTypeId}'.",
+                    Path: $"{policiesPath}.hedge.max_hedges"));
                 continue;
             }
 
@@ -1651,6 +1698,7 @@ public static class PlanCompiler
         var bulkhead = default(BulkheadPolicy);
         var memo = default(MemoPolicy);
         var retry = default(RetryPolicy);
+        var hedge = default(HedgePolicy);
 
         foreach (var prop in json.EnumerateObject())
         {
@@ -1723,6 +1771,15 @@ public static class PlanCompiler
 
                     break;
 
+                case "hedge":
+                    if (!TryBindHedge(prop.Value, $"{policiesPath}.hedge", out hedge, diagnostics))
+                    {
+                        policy = default;
+                        return false;
+                    }
+
+                    break;
+
                 default:
                     diagnostics.Add(new PlanDiagnostic(
                         Severity: PlanDiagnosticSeverity.Error,
@@ -1734,7 +1791,18 @@ public static class PlanCompiler
             }
         }
 
-        policy = new CallPolicy(timeoutMs, gate, bulkhead, memo, retry);
+        if (retry.IsEnabled && hedge.IsEnabled)
+        {
+            diagnostics.Add(new PlanDiagnostic(
+                Severity: PlanDiagnosticSeverity.Error,
+                Code: CodePoliciesBindingFailed,
+                Message: "Retry and hedge cannot be enabled at the same time.",
+                Path: $"{policiesPath}.hedge"));
+            policy = default;
+            return false;
+        }
+
+        policy = new CallPolicy(timeoutMs, gate, bulkhead, memo, retry, hedge);
         return true;
     }
 
@@ -2361,6 +2429,133 @@ public static class PlanCompiler
         }
 
         memo = new MemoPolicy(key, singleflight);
+        return true;
+    }
+
+    private static bool TryBindHedge(JsonElement element, string hedgePath, out HedgePolicy hedge, List<PlanDiagnostic> diagnostics)
+    {
+        if (element.ValueKind == JsonValueKind.Null)
+        {
+            hedge = default;
+            return true;
+        }
+
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            diagnostics.Add(new PlanDiagnostic(
+                Severity: PlanDiagnosticSeverity.Error,
+                Code: CodePoliciesBindingFailed,
+                Message: "'hedge' must be a JSON object.",
+                Path: hedgePath));
+            hedge = default;
+            return false;
+        }
+
+        int? delayMs = null;
+        int? maxHedges = null;
+
+        foreach (var prop in element.EnumerateObject())
+        {
+            switch (prop.Name)
+            {
+                case "delay_ms":
+                    if (prop.Value.ValueKind == JsonValueKind.Null)
+                    {
+                        delayMs = null;
+                        break;
+                    }
+
+                    if (prop.Value.ValueKind != JsonValueKind.Number || !prop.Value.TryGetInt32(out var parsedDelayMs))
+                    {
+                        diagnostics.Add(new PlanDiagnostic(
+                            Severity: PlanDiagnosticSeverity.Error,
+                            Code: CodePoliciesBindingFailed,
+                            Message: "'policies.hedge.delay_ms' must be an integer.",
+                            Path: $"{hedgePath}.delay_ms"));
+                        hedge = default;
+                        return false;
+                    }
+
+                    if (parsedDelayMs < 0)
+                    {
+                        diagnostics.Add(new PlanDiagnostic(
+                            Severity: PlanDiagnosticSeverity.Error,
+                            Code: CodePoliciesBindingFailed,
+                            Message: "'policies.hedge.delay_ms' must be >= 0 when set.",
+                            Path: $"{hedgePath}.delay_ms"));
+                        hedge = default;
+                        return false;
+                    }
+
+                    delayMs = parsedDelayMs;
+                    break;
+
+                case "max_hedges":
+                    if (prop.Value.ValueKind == JsonValueKind.Null)
+                    {
+                        maxHedges = null;
+                        break;
+                    }
+
+                    if (prop.Value.ValueKind != JsonValueKind.Number || !prop.Value.TryGetInt32(out var parsedMaxHedges))
+                    {
+                        diagnostics.Add(new PlanDiagnostic(
+                            Severity: PlanDiagnosticSeverity.Error,
+                            Code: CodePoliciesBindingFailed,
+                            Message: "'policies.hedge.max_hedges' must be an integer.",
+                            Path: $"{hedgePath}.max_hedges"));
+                        hedge = default;
+                        return false;
+                    }
+
+                    if (parsedMaxHedges <= 0)
+                    {
+                        diagnostics.Add(new PlanDiagnostic(
+                            Severity: PlanDiagnosticSeverity.Error,
+                            Code: CodePoliciesBindingFailed,
+                            Message: "'policies.hedge.max_hedges' must be > 0 when set.",
+                            Path: $"{hedgePath}.max_hedges"));
+                        hedge = default;
+                        return false;
+                    }
+
+                    maxHedges = parsedMaxHedges;
+                    break;
+
+                default:
+                    diagnostics.Add(new PlanDiagnostic(
+                        Severity: PlanDiagnosticSeverity.Error,
+                        Code: CodePoliciesBindingFailed,
+                        Message: $"Unknown hedge field '{prop.Name}'.",
+                        Path: $"{hedgePath}.{prop.Name}"));
+                    hedge = default;
+                    return false;
+            }
+        }
+
+        if (delayMs is null)
+        {
+            diagnostics.Add(new PlanDiagnostic(
+                Severity: PlanDiagnosticSeverity.Error,
+                Code: CodePoliciesBindingFailed,
+                Message: "Missing required integer: 'policies.hedge.delay_ms'.",
+                Path: $"{hedgePath}.delay_ms"));
+            hedge = default;
+            return false;
+        }
+
+        if (maxHedges is null)
+        {
+            diagnostics.Add(new PlanDiagnostic(
+                Severity: PlanDiagnosticSeverity.Error,
+                Code: CodePoliciesBindingFailed,
+                Message: "Missing required integer: 'policies.hedge.max_hedges'.",
+                Path: $"{hedgePath}.max_hedges"));
+            hedge = default;
+            return false;
+        }
+
+        hedge = new HedgePolicy(delayMs.Value, maxHedges.Value);
         return true;
     }
 }

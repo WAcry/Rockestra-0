@@ -350,6 +350,216 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             return (desiredTimeoutMs, "timeout");
         }
 
+        static ValueTask<Outcome<TOut>> ExecuteWithHedgeAsync(
+            IParallelSlotCall<TIn, TOut> call,
+            TIn input,
+            FlowContext flow,
+            ModuleCatalog modules,
+            CallPolicy policy,
+            int remainingMs,
+            BulkheadLimiter? slotBulkheadLimiter,
+            BulkheadLimiter? limitBulkheadLimiter,
+            TimeProvider time)
+        {
+            var maxHedges = policy.Hedge.MaxHedges;
+            var delayMs = policy.Hedge.DelayMs;
+
+            var (timeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(policy.TimeoutMs, remainingMs);
+            var (firstTask, firstAttemptCts) = StartHedgedAttempt(call, input, flow, modules, timeoutMs, timeoutCode, slotBulkheadLimiter, limitBulkheadLimiter);
+
+            if (firstTask.IsCompletedSuccessfully)
+            {
+                return new ValueTask<Outcome<TOut>>(firstTask.Result);
+            }
+
+            return AwaitHedgesAsync(
+                firstTask,
+                firstAttemptCts,
+                call,
+                input,
+                flow,
+                modules,
+                policy,
+                maxHedges,
+                delayMs,
+                slotBulkheadLimiter,
+                limitBulkheadLimiter,
+                time);
+
+            static async ValueTask<Outcome<TOut>> AwaitHedgesAsync(
+                Task<Outcome<TOut>> firstTask,
+                CancellationTokenSource? firstAttemptCts,
+                IParallelSlotCall<TIn, TOut> call,
+                TIn input,
+                FlowContext flow,
+                ModuleCatalog modules,
+                CallPolicy policy,
+                int maxHedges,
+                int delayMs,
+                BulkheadLimiter? slotBulkheadLimiter,
+                BulkheadLimiter? limitBulkheadLimiter,
+                TimeProvider time)
+            {
+                var tasks = new List<Task<Outcome<TOut>>>(capacity: maxHedges + 1) { firstTask };
+                var ctss = new List<CancellationTokenSource?>(capacity: maxHedges + 1) { firstAttemptCts };
+
+                using var delayCts = new CancellationTokenSource();
+                var delayTask = Task.Delay(TimeSpan.FromMilliseconds(delayMs), time, delayCts.Token);
+
+                var hedgesStarted = 0;
+                var lastOutcome = default(Outcome<TOut>);
+
+                while (tasks.Count > 0)
+                {
+                    Task<Outcome<TOut>> completedAttempt;
+
+                    if (hedgesStarted < maxHedges && !flow.CancellationToken.IsCancellationRequested)
+                    {
+                        var anyAttempt = Task.WhenAny(tasks);
+                        var completed = await Task.WhenAny(anyAttempt, delayTask).ConfigureAwait(false);
+                        if (completed == delayTask)
+                        {
+                            var remainingMs = GetRemainingBudgetMs(time, flow.Deadline);
+                            if (remainingMs > 0)
+                            {
+                                var (timeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(policy.TimeoutMs, remainingMs);
+                                var (task, attemptCts) = StartHedgedAttempt(call, input, flow, modules, timeoutMs, timeoutCode, slotBulkheadLimiter, limitBulkheadLimiter);
+
+                                tasks.Add(task);
+                                ctss.Add(attemptCts);
+                                hedgesStarted++;
+                            }
+                            else
+                            {
+                                hedgesStarted = maxHedges;
+                            }
+
+                            if (hedgesStarted < maxHedges && !flow.CancellationToken.IsCancellationRequested)
+                            {
+                                delayTask = Task.Delay(TimeSpan.FromMilliseconds(delayMs), time, delayCts.Token);
+                            }
+
+                            continue;
+                        }
+
+                        completedAttempt = await anyAttempt.ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        completedAttempt = await Task.WhenAny(tasks).ConfigureAwait(false);
+                    }
+
+                    var outcome = await completedAttempt.ConfigureAwait(false);
+                    lastOutcome = outcome;
+
+                    if (outcome.IsOk)
+                    {
+                        delayCts.Cancel();
+                        CancelOtherAttempts(tasks, ctss, completedAttempt);
+                        return outcome;
+                    }
+
+                    var index = tasks.IndexOf(completedAttempt);
+                    if (index >= 0)
+                    {
+                        tasks.RemoveAt(index);
+                        ctss.RemoveAt(index);
+                    }
+                }
+
+                delayCts.Cancel();
+                return lastOutcome;
+            }
+
+            static void CancelOtherAttempts(
+                List<Task<Outcome<TOut>>> tasks,
+                List<CancellationTokenSource?> ctss,
+                Task<Outcome<TOut>> winner)
+            {
+                for (var i = 0; i < tasks.Count; i++)
+                {
+                    if (ReferenceEquals(tasks[i], winner))
+                    {
+                        continue;
+                    }
+
+                    var cts = ctss[i];
+                    if (cts is null)
+                    {
+                        continue;
+                    }
+
+                    TryCancelNoThrow(cts);
+                }
+            }
+
+            static void TryCancelNoThrow(CancellationTokenSource cts)
+            {
+                try
+                {
+                    cts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+
+            static (Task<Outcome<TOut>> Task, CancellationTokenSource? AttemptCts) StartHedgedAttempt(
+                IParallelSlotCall<TIn, TOut> call,
+                TIn input,
+                FlowContext flow,
+                ModuleCatalog modules,
+                int timeoutMs,
+                string timeoutCode,
+                BulkheadLimiter? slotBulkheadLimiter,
+                BulkheadLimiter? limitBulkheadLimiter)
+            {
+                BulkheadLimiter? acquiredSlotBulkhead = null;
+                BulkheadLimiter? acquiredLimitBulkhead = null;
+
+                if (slotBulkheadLimiter is not null)
+                {
+                    if (!slotBulkheadLimiter.TryAcquire())
+                    {
+                        return (Task.FromResult(Outcome<TOut>.Rejected("bulkhead_rejected")), AttemptCts: null);
+                    }
+
+                    acquiredSlotBulkhead = slotBulkheadLimiter;
+                }
+
+                if (limitBulkheadLimiter is not null)
+                {
+                    if (!limitBulkheadLimiter.TryAcquire())
+                    {
+                        acquiredSlotBulkhead?.Release();
+                        return (Task.FromResult(Outcome<TOut>.Rejected("bulkhead_rejected")), AttemptCts: null);
+                    }
+
+                    acquiredLimitBulkhead = limitBulkheadLimiter;
+                }
+
+                var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(flow.CancellationToken);
+
+                var task = ExecuteWithTimeoutAsync(
+                    call,
+                    input,
+                    flow,
+                    modules,
+                    attemptCts,
+                    timeoutMs,
+                    timeoutCode,
+                    acquiredSlotBulkhead,
+                    acquiredLimitBulkhead);
+
+                if (task.IsCompletedSuccessfully)
+                {
+                    return (Task.FromResult(task.Result), AttemptCts: null);
+                }
+
+                return (task.AsTask(), attemptCts);
+            }
+        }
+
         static ValueTask<Outcome<TOut>> ExecuteWithRetryAsync(
             IParallelSlotCall<TIn, TOut> call,
             TIn input,
@@ -361,6 +571,11 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             BulkheadLimiter? limitBulkheadLimiter,
             TimeProvider time)
         {
+            if (policy.Hedge.IsEnabled)
+            {
+                return ExecuteWithHedgeAsync(call, input, flow, modules, policy, remainingMs, slotBulkheadLimiter, limitBulkheadLimiter, time);
+            }
+
             var maxAttempts = policy.Retry.MaxAttempts;
 
             var attempt = 1;
@@ -479,7 +694,8 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                 acquiredLimitBulkhead = limitBulkheadLimiter;
             }
 
-            return ExecuteWithTimeoutAsync(call, input, flow, modules, timeoutMs, timeoutCode, acquiredSlotBulkhead, acquiredLimitBulkhead);
+            var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(flow.CancellationToken);
+            return ExecuteWithTimeoutAsync(call, input, flow, modules, attemptCts, timeoutMs, timeoutCode, acquiredSlotBulkhead, acquiredLimitBulkhead);
         }
 
         static ValueTask<Outcome<TOut>> ExecuteWithTimeoutAsync(
@@ -487,12 +703,12 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             TIn input,
             FlowContext flow,
             ModuleCatalog modules,
+            CancellationTokenSource attemptCts,
             int timeoutMs,
             string timeoutCode,
             BulkheadLimiter? slotBulkhead,
             BulkheadLimiter? limitBulkhead)
         {
-            var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(flow.CancellationToken);
             try
             {
                 var task = call.ExecuteAsync(input, flow, modules, attemptCts.Token);

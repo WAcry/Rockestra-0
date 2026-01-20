@@ -7,17 +7,28 @@ public readonly struct CallPolicy
     private readonly BulkheadPolicy _bulkhead;
     private readonly MemoPolicy _memo;
     private readonly RetryPolicy _retry;
+    private readonly HedgePolicy _hedge;
 
     public CallPolicy(int timeoutMs, GatePolicy gate, BulkheadPolicy bulkhead, MemoPolicy memo)
-        : this(timeoutMs, gate, bulkhead, memo, retry: default)
+        : this(timeoutMs, gate, bulkhead, memo, retry: default, hedge: default)
     {
     }
 
     public CallPolicy(int timeoutMs, GatePolicy gate, BulkheadPolicy bulkhead, MemoPolicy memo, RetryPolicy retry)
+        : this(timeoutMs, gate, bulkhead, memo, retry, hedge: default)
+    {
+    }
+
+    public CallPolicy(int timeoutMs, GatePolicy gate, BulkheadPolicy bulkhead, MemoPolicy memo, RetryPolicy retry, HedgePolicy hedge)
     {
         if (timeoutMs < 0)
         {
             throw new ArgumentOutOfRangeException(nameof(timeoutMs), timeoutMs, "TimeoutMs must be >= 0 (0 means unset).");
+        }
+
+        if (retry.IsEnabled && hedge.IsEnabled)
+        {
+            throw new InvalidOperationException("Retry and hedge cannot be enabled at the same time.");
         }
 
         _timeoutMs = timeoutMs;
@@ -25,6 +36,7 @@ public readonly struct CallPolicy
         _bulkhead = bulkhead;
         _memo = memo;
         _retry = retry;
+        _hedge = hedge;
     }
 
     public int TimeoutMs => _timeoutMs;
@@ -37,9 +49,11 @@ public readonly struct CallPolicy
 
     public RetryPolicy Retry => _retry;
 
+    public HedgePolicy Hedge => _hedge;
+
     public bool HasTimeout => _timeoutMs != 0;
 
-    public CallPolicy WithTimeoutMs(int timeoutMs) => new(timeoutMs, _gate, _bulkhead, _memo, _retry);
+    public CallPolicy WithTimeoutMs(int timeoutMs) => new(timeoutMs, _gate, _bulkhead, _memo, _retry, _hedge);
 }
 
 [Flags]
@@ -81,6 +95,34 @@ public readonly struct RetryPolicy
             OutcomeKind.Fail => (_on & RetryOn.Fail) != 0,
             _ => false,
         };
+}
+
+public readonly struct HedgePolicy
+{
+    private readonly int _delayMs;
+    private readonly int _maxHedges;
+
+    public HedgePolicy(int delayMs, int maxHedges)
+    {
+        if (delayMs < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(delayMs), delayMs, "DelayMs must be >= 0.");
+        }
+
+        if (maxHedges <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxHedges), maxHedges, "MaxHedges must be > 0.");
+        }
+
+        _delayMs = delayMs;
+        _maxHedges = maxHedges;
+    }
+
+    public int DelayMs => _delayMs;
+
+    public int MaxHedges => _maxHedges;
+
+    public bool IsEnabled => _maxHedges > 0;
 }
 
 public readonly struct BulkheadPolicy
