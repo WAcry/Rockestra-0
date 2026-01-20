@@ -337,11 +337,37 @@ public static class PipelineSlotPlan
             return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Skipped("gate_out"));
         }
 
+        var shadow = policy.Shadow;
+        var isShadow = shadow.IsEnabled;
+        if (isShadow && !ShadowExecution.IsSampled(shadow))
+        {
+            if (typeof(TIn) == typeof(TOut))
+            {
+                var value = System.Runtime.CompilerServices.Unsafe.As<TIn, TOut>(ref input);
+                return new ValueTask<Outcome<TOut>>(inputKind == OutcomeKind.Fallback ? Outcome<TOut>.Fallback(value) : Outcome<TOut>.Ok(value));
+            }
+
+            return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Skipped(ShadowExecution.NotSampledCode));
+        }
+
         var remainingMs = GetRemainingBudgetMs(flow.TimeProvider, flow.Deadline);
         if (remainingMs <= 0)
         {
+            if (isShadow)
+            {
+                if (typeof(TIn) == typeof(TOut))
+                {
+                    var value = System.Runtime.CompilerServices.Unsafe.As<TIn, TOut>(ref input);
+                    return new ValueTask<Outcome<TOut>>(inputKind == OutcomeKind.Fallback ? Outcome<TOut>.Fallback(value) : Outcome<TOut>.Ok(value));
+                }
+
+                return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Skipped(ShadowExecution.BudgetExceededCode));
+            }
+
             return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Skipped("deadline_exceeded"));
         }
+
+        var desiredTimeoutMs = (isShadow && shadow.TimeoutMs > 0) ? shadow.TimeoutMs : policy.TimeoutMs;
 
         if (policy.Memo.IsEnabled)
         {
@@ -360,7 +386,7 @@ public static class PipelineSlotPlan
                     return new ValueTask<Outcome<TOut>>(memoTask);
                 }
 
-                return ExecuteAndSetMemoAsync(memoTcs!, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, input, flow, modules, exec, remainingMs);
+                return ExecuteAndSetMemoAsync(memoTcs!, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs);
             }
 
             if (exec.Memo.TryGetCompletedTask<TOut>(memoKey, out var completedTask))
@@ -368,7 +394,7 @@ public static class PipelineSlotPlan
                 return new ValueTask<Outcome<TOut>>(completedTask);
             }
 
-            var outcomeTask = ExecuteCoreWithRetryAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, input, flow, modules, exec, remainingMs);
+            var outcomeTask = ExecuteCoreWithRetryAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs);
             if (outcomeTask.IsCompletedSuccessfully)
             {
                 var outcome = outcomeTask.Result;
@@ -379,7 +405,7 @@ public static class PipelineSlotPlan
             return ExecuteAndStoreCompletedMemoAsync(outcomeTask, exec.Memo, memoKey);
         }
 
-        return ExecuteCoreWithRetryAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, input, flow, modules, exec, remainingMs);
+        return ExecuteCoreWithRetryAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs);
     }
 
     private static async ValueTask<Outcome<TOut>> ExecuteAndSetMemoAsync<TArgs, TIn, TOut>(
@@ -390,6 +416,7 @@ public static class PipelineSlotPlan
         string moduleTypeId,
         TArgs args,
         CallPolicy policy,
+        int desiredTimeoutMs,
         TIn input,
         FlowContext flow,
         ModuleCatalog modules,
@@ -397,7 +424,7 @@ public static class PipelineSlotPlan
         int remainingMs)
         where TArgs : notnull
     {
-        var outcome = await ExecuteCoreWithRetryAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, input, flow, modules, exec, remainingMs)
+        var outcome = await ExecuteCoreWithRetryAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs)
             .ConfigureAwait(false);
         memoTcs.TrySetResult(outcome);
         return outcome;
@@ -420,6 +447,7 @@ public static class PipelineSlotPlan
         string moduleTypeId,
         TArgs args,
         CallPolicy policy,
+        int desiredTimeoutMs,
         TIn input,
         FlowContext flow,
         ModuleCatalog modules,
@@ -438,6 +466,7 @@ public static class PipelineSlotPlan
                     moduleTypeId,
                     args,
                     policy,
+                    desiredTimeoutMs,
                     input,
                     flow,
                     modules,
@@ -452,6 +481,7 @@ public static class PipelineSlotPlan
                 moduleTypeId,
                 args,
                 policy,
+                desiredTimeoutMs,
                 input,
                 flow,
                 modules,
@@ -462,14 +492,14 @@ public static class PipelineSlotPlan
         var maxAttempts = policy.Retry.MaxAttempts;
         if (maxAttempts <= 1)
         {
-            return ExecuteCoreAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, input, flow, modules, exec, remainingMs);
+            return ExecuteCoreAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs);
         }
 
         var attempt = 1;
-        var task = ExecuteCoreAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, input, flow, modules, exec, remainingMs);
+        var task = ExecuteCoreAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs);
         if (!task.IsCompletedSuccessfully)
         {
-            return AwaitRetryAsync(task, attempt, maxAttempts, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, input, flow, modules, exec);
+            return AwaitRetryAsync(task, attempt, maxAttempts, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec);
         }
 
         var outcome = task.Result;
@@ -488,10 +518,10 @@ public static class PipelineSlotPlan
 
             attempt++;
 
-            task = ExecuteCoreAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, input, flow, modules, exec, remainingMs);
+            task = ExecuteCoreAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs);
             if (!task.IsCompletedSuccessfully)
             {
-                return AwaitRetryAsync(task, attempt, maxAttempts, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, input, flow, modules, exec);
+                return AwaitRetryAsync(task, attempt, maxAttempts, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec);
             }
 
             outcome = task.Result;
@@ -512,6 +542,7 @@ public static class PipelineSlotPlan
             string moduleTypeId,
             TArgs args,
             CallPolicy policy,
+            int desiredTimeoutMs,
             TIn input,
             FlowContext flow,
             ModuleCatalog modules,
@@ -533,7 +564,7 @@ public static class PipelineSlotPlan
                 }
 
                 attempt++;
-                outcome = await ExecuteCoreAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, input, flow, modules, exec, remainingMs)
+                outcome = await ExecuteCoreAsync<TArgs, TIn, TOut>(slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs)
                     .ConfigureAwait(false);
             }
         }
@@ -546,6 +577,7 @@ public static class PipelineSlotPlan
         string moduleTypeId,
         TArgs args,
         CallPolicy policy,
+        int desiredTimeoutMs,
         TIn input,
         FlowContext flow,
         ModuleCatalog modules,
@@ -557,7 +589,7 @@ public static class PipelineSlotPlan
         var maxHedges = policy.Hedge.MaxHedges;
         var delayMs = policy.Hedge.DelayMs;
 
-        var (timeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(policy.TimeoutMs, remainingMs);
+        var (timeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(desiredTimeoutMs, remainingMs);
         var (firstTask, firstAttemptCts) = StartAttempt<TArgs, TIn, TOut>(
             slotId,
             slotMaxConcurrency,
@@ -581,6 +613,7 @@ public static class PipelineSlotPlan
             moduleTypeId,
             args,
             policy,
+            desiredTimeoutMs,
             input,
             flow,
             modules,
@@ -598,6 +631,7 @@ public static class PipelineSlotPlan
             string moduleTypeId,
             TArgs args,
             CallPolicy policy,
+            int desiredTimeoutMs,
             TIn input,
             FlowContext flow,
             ModuleCatalog modules,
@@ -634,23 +668,23 @@ public static class PipelineSlotPlan
                         }
                         else
                         {
-                            var remainingMs = GetRemainingBudgetMs(flow.TimeProvider, flow.Deadline);
-                            if (remainingMs > 0 && attemptsLaunched < maxAttemptsTotal)
-                            {
-                                var (timeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(policy.TimeoutMs, remainingMs);
-                                var (task, attemptCts) = StartAttempt<TArgs, TIn, TOut>(
-                                    slotId,
-                                    slotMaxConcurrency,
-                                    stepId,
-                                    moduleTypeId,
-                                    args,
-                                    policy,
-                                    input,
-                                    flow,
-                                    modules,
-                                    exec,
-                                    timeoutMs,
-                                    timeoutCode);
+                                var remainingMs = GetRemainingBudgetMs(flow.TimeProvider, flow.Deadline);
+                                if (remainingMs > 0 && attemptsLaunched < maxAttemptsTotal)
+                                {
+                                    var (timeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(desiredTimeoutMs, remainingMs);
+                                    var (task, attemptCts) = StartAttempt<TArgs, TIn, TOut>(
+                                        slotId,
+                                        slotMaxConcurrency,
+                                        stepId,
+                                        moduleTypeId,
+                                        args,
+                                        policy,
+                                        input,
+                                        flow,
+                                        modules,
+                                        exec,
+                                        timeoutMs,
+                                        timeoutCode);
 
                                 tasks.Add(task);
                                 ctss.Add(attemptCts);
@@ -704,15 +738,15 @@ public static class PipelineSlotPlan
                     policy.Retry.ShouldRetry(outcome.Kind) &&
                     !flow.CancellationToken.IsCancellationRequested)
                 {
-                    var remainingMs = GetRemainingBudgetMs(flow.TimeProvider, flow.Deadline);
-                    if (remainingMs > 0)
-                    {
-                        var (timeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(policy.TimeoutMs, remainingMs);
-                        var (task, attemptCts) = StartAttempt<TArgs, TIn, TOut>(
-                            slotId,
-                            slotMaxConcurrency,
-                            stepId,
-                            moduleTypeId,
+                        var remainingMs = GetRemainingBudgetMs(flow.TimeProvider, flow.Deadline);
+                        if (remainingMs > 0)
+                        {
+                            var (timeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(desiredTimeoutMs, remainingMs);
+                            var (task, attemptCts) = StartAttempt<TArgs, TIn, TOut>(
+                                slotId,
+                                slotMaxConcurrency,
+                                stepId,
+                                moduleTypeId,
                             args,
                             policy,
                             input,
@@ -774,6 +808,7 @@ public static class PipelineSlotPlan
         string moduleTypeId,
         TArgs args,
         CallPolicy policy,
+        int desiredTimeoutMs,
         TIn input,
         FlowContext flow,
         ModuleCatalog modules,
@@ -784,7 +819,7 @@ public static class PipelineSlotPlan
         var maxHedges = policy.Hedge.MaxHedges;
         var delayMs = policy.Hedge.DelayMs;
 
-        var (timeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(policy.TimeoutMs, remainingMs);
+        var (timeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(desiredTimeoutMs, remainingMs);
         var (firstTask, firstAttemptCts) = StartAttempt<TArgs, TIn, TOut>(
             slotId,
             slotMaxConcurrency,
@@ -830,7 +865,7 @@ public static class PipelineSlotPlan
                         var remainingMs = GetRemainingBudgetMs(flow.TimeProvider, flow.Deadline);
                         if (remainingMs > 0)
                         {
-                            (timeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(policy.TimeoutMs, remainingMs);
+                            (timeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(desiredTimeoutMs, remainingMs);
                             var (task, attemptCts) = StartAttempt<TArgs, TIn, TOut>(
                                 slotId,
                                 slotMaxConcurrency,
@@ -1077,6 +1112,7 @@ public static class PipelineSlotPlan
         string moduleTypeId,
         TArgs args,
         CallPolicy policy,
+        int desiredTimeoutMs,
         TIn input,
         FlowContext flow,
         ModuleCatalog modules,
@@ -1107,7 +1143,7 @@ public static class PipelineSlotPlan
             }
         }
 
-        var (effectiveTimeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(policy.TimeoutMs, remainingMs);
+        var (effectiveTimeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(desiredTimeoutMs, remainingMs);
         var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(flow.CancellationToken);
 
         try

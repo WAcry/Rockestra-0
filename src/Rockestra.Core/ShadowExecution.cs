@@ -1,0 +1,25 @@
+namespace Rockestra.Core;
+
+internal static class ShadowExecution
+{
+    public const string NotSampledCode = "shadow_not_sampled";
+    public const string BudgetExceededCode = "shadow_budget_exceeded";
+
+    public static bool IsSampled(in ShadowPolicy shadow)
+    {
+        var sampleRate = shadow.SampleRate;
+
+        if (sampleRate <= 0)
+        {
+            return false;
+        }
+
+        if (sampleRate >= 100)
+        {
+            return true;
+        }
+
+        return Random.Shared.Next(0, 100) < sampleRate;
+    }
+}
+

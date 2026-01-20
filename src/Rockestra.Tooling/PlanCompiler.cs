@@ -836,6 +836,19 @@ public static class PlanCompiler
                 continue;
             }
 
+            if (maxTimeoutMsHard is not null &&
+                policy.Shadow.IsEnabled &&
+                policy.Shadow.TimeoutMs > 0 &&
+                policy.Shadow.TimeoutMs > maxTimeoutMsHard.Value)
+            {
+                diagnostics.Add(new PlanDiagnostic(
+                    Severity: PlanDiagnosticSeverity.Error,
+                    Code: CodeGuardrailsMaxTimeoutMsHard,
+                    Message: $"Call violates guardrails hard cap. shadow.timeout_ms={policy.Shadow.TimeoutMs}, max_timeout_ms_hard={maxTimeoutMsHard.Value}. call_id='{call.CallId}', module_type_id='{moduleTypeId}'.",
+                    Path: $"{policiesPath}.shadow.timeout_ms"));
+                continue;
+            }
+
             var maxHedgesHard = guardrails?.SafetyBudgets?.MaxHedgesHard;
             if (maxHedgesHard is not null && policy.Hedge.IsEnabled && policy.Hedge.MaxHedges > maxHedgesHard.Value)
             {
@@ -1178,6 +1191,19 @@ public static class PlanCompiler
                     Code: CodeGuardrailsMaxTimeoutMsHard,
                     Message: $"Call violates guardrails hard cap. timeout_ms={policy.TimeoutMs}, max_timeout_ms_hard={maxTimeoutMsHard.Value}. step_id='{step.StepId}', module_type_id='{moduleTypeId}'.",
                     Path: $"{policiesPath}.timeout_ms"));
+                continue;
+            }
+
+            if (maxTimeoutMsHard is not null &&
+                policy.Shadow.IsEnabled &&
+                policy.Shadow.TimeoutMs > 0 &&
+                policy.Shadow.TimeoutMs > maxTimeoutMsHard.Value)
+            {
+                diagnostics.Add(new PlanDiagnostic(
+                    Severity: PlanDiagnosticSeverity.Error,
+                    Code: CodeGuardrailsMaxTimeoutMsHard,
+                    Message: $"Call violates guardrails hard cap. shadow.timeout_ms={policy.Shadow.TimeoutMs}, max_timeout_ms_hard={maxTimeoutMsHard.Value}. step_id='{step.StepId}', module_type_id='{moduleTypeId}'.",
+                    Path: $"{policiesPath}.shadow.timeout_ms"));
                 continue;
             }
 
@@ -1699,6 +1725,7 @@ public static class PlanCompiler
         var memo = default(MemoPolicy);
         var retry = default(RetryPolicy);
         var hedge = default(HedgePolicy);
+        var shadow = default(ShadowPolicy);
 
         foreach (var prop in json.EnumerateObject())
         {
@@ -1780,6 +1807,15 @@ public static class PlanCompiler
 
                     break;
 
+                case "shadow":
+                    if (!TryBindShadow(prop.Value, $"{policiesPath}.shadow", out shadow, diagnostics))
+                    {
+                        policy = default;
+                        return false;
+                    }
+
+                    break;
+
                 default:
                     diagnostics.Add(new PlanDiagnostic(
                         Severity: PlanDiagnosticSeverity.Error,
@@ -1791,7 +1827,110 @@ public static class PlanCompiler
             }
         }
 
-        policy = new CallPolicy(timeoutMs, gate, bulkhead, memo, retry, hedge);
+        policy = new CallPolicy(timeoutMs, gate, bulkhead, memo, retry, hedge, shadow);
+        return true;
+    }
+
+    private static bool TryBindShadow(JsonElement element, string shadowPath, out ShadowPolicy shadow, List<PlanDiagnostic> diagnostics)
+    {
+        if (element.ValueKind == JsonValueKind.Null)
+        {
+            shadow = default;
+            return true;
+        }
+
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            diagnostics.Add(new PlanDiagnostic(
+                Severity: PlanDiagnosticSeverity.Error,
+                Code: CodePoliciesBindingFailed,
+                Message: "'shadow' must be a JSON object.",
+                Path: shadowPath));
+            shadow = default;
+            return false;
+        }
+
+        var sampleRate = 0;
+        var timeoutMs = 0;
+
+        foreach (var prop in element.EnumerateObject())
+        {
+            switch (prop.Name)
+            {
+                case "sample_rate":
+                    if (prop.Value.ValueKind == JsonValueKind.Null)
+                    {
+                        sampleRate = 0;
+                        break;
+                    }
+
+                    if (prop.Value.ValueKind != JsonValueKind.Number || !prop.Value.TryGetInt32(out sampleRate))
+                    {
+                        diagnostics.Add(new PlanDiagnostic(
+                            Severity: PlanDiagnosticSeverity.Error,
+                            Code: CodePoliciesBindingFailed,
+                            Message: "'policies.shadow.sample_rate' must be an integer.",
+                            Path: $"{shadowPath}.sample_rate"));
+                        shadow = default;
+                        return false;
+                    }
+
+                    if (sampleRate < 0 || sampleRate > 100)
+                    {
+                        diagnostics.Add(new PlanDiagnostic(
+                            Severity: PlanDiagnosticSeverity.Error,
+                            Code: CodePoliciesBindingFailed,
+                            Message: "'policies.shadow.sample_rate' must be in [0, 100].",
+                            Path: $"{shadowPath}.sample_rate"));
+                        shadow = default;
+                        return false;
+                    }
+
+                    break;
+
+                case "timeout_ms":
+                    if (prop.Value.ValueKind == JsonValueKind.Null)
+                    {
+                        timeoutMs = 0;
+                        break;
+                    }
+
+                    if (prop.Value.ValueKind != JsonValueKind.Number || !prop.Value.TryGetInt32(out timeoutMs))
+                    {
+                        diagnostics.Add(new PlanDiagnostic(
+                            Severity: PlanDiagnosticSeverity.Error,
+                            Code: CodePoliciesBindingFailed,
+                            Message: "'policies.shadow.timeout_ms' must be an integer.",
+                            Path: $"{shadowPath}.timeout_ms"));
+                        shadow = default;
+                        return false;
+                    }
+
+                    if (timeoutMs <= 0)
+                    {
+                        diagnostics.Add(new PlanDiagnostic(
+                            Severity: PlanDiagnosticSeverity.Error,
+                            Code: CodePoliciesBindingFailed,
+                            Message: "'policies.shadow.timeout_ms' must be > 0 when set.",
+                            Path: $"{shadowPath}.timeout_ms"));
+                        shadow = default;
+                        return false;
+                    }
+
+                    break;
+
+                default:
+                    diagnostics.Add(new PlanDiagnostic(
+                        Severity: PlanDiagnosticSeverity.Error,
+                        Code: CodePoliciesBindingFailed,
+                        Message: $"Unknown shadow field '{prop.Name}'.",
+                        Path: $"{shadowPath}.{prop.Name}"));
+                    shadow = default;
+                    return false;
+            }
+        }
+
+        shadow = new ShadowPolicy(sampleRate, timeoutMs);
         return true;
     }
 

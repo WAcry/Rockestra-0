@@ -38,6 +38,80 @@ public readonly struct BlueprintContext
         ArgumentException.ThrowIfNullOrEmpty(slotId);
         return new SlotBuilder(_flowId, slotId, _flow, _modules, _exec);
     }
+
+    public void DeferShadow<T>(ValueTask<T> shadowTask, int maxExtraWaitMs)
+    {
+        if (maxExtraWaitMs <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxExtraWaitMs), maxExtraWaitMs, "MaxExtraWaitMs must be > 0.");
+        }
+
+        if (shadowTask.IsCompletedSuccessfully)
+        {
+            return;
+        }
+
+        var task = shadowTask.AsTask();
+        if (task.IsCompleted)
+        {
+            if (task.IsFaulted)
+            {
+                _ = task.Exception;
+            }
+
+            return;
+        }
+
+        _exec.Shadows.Defer(task, maxExtraWaitMs);
+    }
+
+    public void DeferShadow(ValueTask shadowTask, int maxExtraWaitMs)
+    {
+        if (maxExtraWaitMs <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxExtraWaitMs), maxExtraWaitMs, "MaxExtraWaitMs must be > 0.");
+        }
+
+        if (shadowTask.IsCompletedSuccessfully)
+        {
+            return;
+        }
+
+        var task = shadowTask.AsTask();
+        if (task.IsCompleted)
+        {
+            if (task.IsFaulted)
+            {
+                _ = task.Exception;
+            }
+
+            return;
+        }
+
+        _exec.Shadows.Defer(task, maxExtraWaitMs);
+    }
+
+    public void DeferShadow(Task shadowTask, int maxExtraWaitMs)
+    {
+        ArgumentNullException.ThrowIfNull(shadowTask);
+
+        if (maxExtraWaitMs <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxExtraWaitMs), maxExtraWaitMs, "MaxExtraWaitMs must be > 0.");
+        }
+
+        if (shadowTask.IsCompleted)
+        {
+            if (shadowTask.IsFaulted)
+            {
+                _ = shadowTask.Exception;
+            }
+
+            return;
+        }
+
+        _exec.Shadows.Defer(shadowTask, maxExtraWaitMs);
+    }
 }
 
 public readonly struct CallBuilder

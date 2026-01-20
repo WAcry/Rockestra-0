@@ -8,6 +8,7 @@ public readonly struct CallPolicy
     private readonly MemoPolicy _memo;
     private readonly RetryPolicy _retry;
     private readonly HedgePolicy _hedge;
+    private readonly ShadowPolicy _shadow;
 
     public CallPolicy(int timeoutMs, GatePolicy gate, BulkheadPolicy bulkhead, MemoPolicy memo)
         : this(timeoutMs, gate, bulkhead, memo, retry: default, hedge: default)
@@ -20,6 +21,11 @@ public readonly struct CallPolicy
     }
 
     public CallPolicy(int timeoutMs, GatePolicy gate, BulkheadPolicy bulkhead, MemoPolicy memo, RetryPolicy retry, HedgePolicy hedge)
+        : this(timeoutMs, gate, bulkhead, memo, retry, hedge, shadow: default)
+    {
+    }
+
+    public CallPolicy(int timeoutMs, GatePolicy gate, BulkheadPolicy bulkhead, MemoPolicy memo, RetryPolicy retry, HedgePolicy hedge, ShadowPolicy shadow)
     {
         if (timeoutMs < 0)
         {
@@ -32,6 +38,7 @@ public readonly struct CallPolicy
         _memo = memo;
         _retry = retry;
         _hedge = hedge;
+        _shadow = shadow;
     }
 
     public int TimeoutMs => _timeoutMs;
@@ -46,9 +53,11 @@ public readonly struct CallPolicy
 
     public HedgePolicy Hedge => _hedge;
 
+    public ShadowPolicy Shadow => _shadow;
+
     public bool HasTimeout => _timeoutMs != 0;
 
-    public CallPolicy WithTimeoutMs(int timeoutMs) => new(timeoutMs, _gate, _bulkhead, _memo, _retry, _hedge);
+    public CallPolicy WithTimeoutMs(int timeoutMs) => new(timeoutMs, _gate, _bulkhead, _memo, _retry, _hedge, _shadow);
 }
 
 [Flags]
@@ -118,6 +127,36 @@ public readonly struct HedgePolicy
     public int MaxHedges => _maxHedges;
 
     public bool IsEnabled => _maxHedges > 0;
+}
+
+public readonly struct ShadowPolicy
+{
+    private readonly int _timeoutMs;
+    private readonly byte _sampleRate;
+    private readonly byte _enabled;
+
+    public ShadowPolicy(int sampleRate, int timeoutMs)
+    {
+        if (sampleRate < 0 || sampleRate > 100)
+        {
+            throw new ArgumentOutOfRangeException(nameof(sampleRate), sampleRate, "SampleRate must be in [0,100].");
+        }
+
+        if (timeoutMs < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(timeoutMs), timeoutMs, "TimeoutMs must be >= 0 (0 means unset).");
+        }
+
+        _sampleRate = (byte)sampleRate;
+        _timeoutMs = timeoutMs;
+        _enabled = 1;
+    }
+
+    public int SampleRate => _sampleRate;
+
+    public int TimeoutMs => _timeoutMs;
+
+    public bool IsEnabled => _enabled != 0;
 }
 
 public readonly struct BulkheadPolicy

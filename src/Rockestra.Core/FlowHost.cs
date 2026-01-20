@@ -21,21 +21,51 @@ public sealed class FlowHost
 
         var flow = _flows.Get<TOut>(flowId);
 
+        CancellationTokenSource? engineCts = null;
+
         try
         {
+            engineCts = CancellationTokenSource.CreateLinkedTokenSource(flowContext.CancellationToken);
+
+            var engineFlow = new FlowContext(
+                services: flowContext.Services,
+                cancellationToken: engineCts.Token,
+                deadline: flowContext.Deadline,
+                timeProvider: flowContext.TimeProvider,
+                slotPlans: flowContext.SlotPlans)
+            {
+                Sink = flowContext.Sink,
+            };
+
             var exec = new FlowExecution();
-            var ctx = new BlueprintContext(flowId, flowContext, _modules, exec);
+            var ctx = new BlueprintContext(flowId, engineFlow, _modules, exec);
             var outcomeTask = flow(ctx);
 
-            if (!outcomeTask.IsCompletedSuccessfully)
+            if (outcomeTask.IsCompletedSuccessfully)
             {
-                return AwaitWithExceptionBoundaryAsync(outcomeTask, flowContext.CancellationToken);
+                var outcome = outcomeTask.Result;
+                var shadowTask = exec.AwaitDeferredShadowsAsync(engineFlow);
+
+                if (shadowTask.IsCompletedSuccessfully)
+                {
+                    engineCts.Cancel();
+                    engineCts.Dispose();
+                    return new ValueTask<Outcome<TOut>>(outcome);
+                }
+
+                return AwaitDeferredShadowsAfterSyncOutcomeAsync(outcome, shadowTask, engineCts);
             }
 
-            return new ValueTask<Outcome<TOut>>(outcomeTask.Result);
+            return AwaitWithExceptionBoundaryAndShadowAsync(outcomeTask, exec, engineFlow, engineCts, flowContext.CancellationToken);
         }
         catch (OperationCanceledException)
         {
+            if (engineCts is not null)
+            {
+                engineCts.Cancel();
+                engineCts.Dispose();
+            }
+
             return new ValueTask<Outcome<TOut>>(
                 flowContext.CancellationToken.IsCancellationRequested
                     ? Outcome<TOut>.Canceled()
@@ -43,25 +73,79 @@ public sealed class FlowHost
         }
         catch (Exception)
         {
+            if (engineCts is not null)
+            {
+                engineCts.Cancel();
+                engineCts.Dispose();
+            }
+
             return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Fail(ErrorCodes.UnhandledException));
         }
 
-        static async ValueTask<Outcome<TOut>> AwaitWithExceptionBoundaryAsync(ValueTask<Outcome<TOut>> outcomeTask, CancellationToken flowCancellationToken)
+        static async ValueTask<Outcome<TOut>> AwaitWithExceptionBoundaryAndShadowAsync(
+            ValueTask<Outcome<TOut>> outcomeTask,
+            FlowExecution exec,
+            FlowContext flow,
+            CancellationTokenSource engineCts,
+            CancellationToken flowCancellationToken)
         {
+            Outcome<TOut> outcome;
             try
             {
-                return await outcomeTask.ConfigureAwait(false);
+                outcome = await outcomeTask.ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
-                return flowCancellationToken.IsCancellationRequested
+                outcome = flowCancellationToken.IsCancellationRequested
                     ? Outcome<TOut>.Canceled()
                     : Outcome<TOut>.Fail(ErrorCodes.UnexpectedCancellation);
             }
             catch (Exception)
             {
-                return Outcome<TOut>.Fail(ErrorCodes.UnhandledException);
+                outcome = Outcome<TOut>.Fail(ErrorCodes.UnhandledException);
             }
+            finally
+            {
+                try
+                {
+                    var shadowTask = exec.AwaitDeferredShadowsAsync(flow);
+                    if (!shadowTask.IsCompletedSuccessfully)
+                    {
+                        await shadowTask.ConfigureAwait(false);
+                    }
+                }
+                catch
+                {
+                }
+                finally
+                {
+                    engineCts.Cancel();
+                    engineCts.Dispose();
+                }
+            }
+
+            return outcome;
+        }
+
+        static async ValueTask<Outcome<TOut>> AwaitDeferredShadowsAfterSyncOutcomeAsync(
+            Outcome<TOut> outcome,
+            ValueTask shadowTask,
+            CancellationTokenSource engineCts)
+        {
+            try
+            {
+                await shadowTask.ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+            finally
+            {
+                engineCts.Cancel();
+                engineCts.Dispose();
+            }
+
+            return outcome;
         }
     }
 }

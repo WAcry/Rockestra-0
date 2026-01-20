@@ -4,10 +4,16 @@ internal sealed class FlowExecution
 {
     private MemoStore? _memo;
     private BulkheadStore? _bulkheads;
+    private ShadowTaskStore? _shadows;
 
     public MemoStore Memo => _memo ??= new MemoStore();
 
     public BulkheadStore Bulkheads => _bulkheads ??= new BulkheadStore();
+
+    public ShadowTaskStore Shadows => _shadows ??= new ShadowTaskStore();
+
+    public ValueTask AwaitDeferredShadowsAsync(FlowContext flow)
+        => _shadows is null ? default : _shadows.AwaitAsync(flow);
 }
 
 internal sealed class BulkheadStore
@@ -176,5 +182,132 @@ internal sealed class MemoStore
             isLeader = true;
             return tcs;
         }
+    }
+}
+
+internal sealed class ShadowTaskStore
+{
+    private List<Task>? _tasks;
+    private int _maxExtraWaitMs;
+    private bool _hasMaxExtraWaitMs;
+
+    public void Defer(Task task, int maxExtraWaitMs)
+    {
+        ArgumentNullException.ThrowIfNull(task);
+
+        if (maxExtraWaitMs <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxExtraWaitMs), maxExtraWaitMs, "MaxExtraWaitMs must be > 0.");
+        }
+
+        if (task.IsCompleted)
+        {
+            if (task.IsFaulted)
+            {
+                _ = task.Exception;
+            }
+
+            return;
+        }
+
+        if (!_hasMaxExtraWaitMs)
+        {
+            _maxExtraWaitMs = maxExtraWaitMs;
+            _hasMaxExtraWaitMs = true;
+        }
+        else if (_maxExtraWaitMs != maxExtraWaitMs)
+        {
+            throw new InvalidOperationException($"All deferred shadow tasks must use the same maxExtraWaitMs. Existing={_maxExtraWaitMs}, New={maxExtraWaitMs}.");
+        }
+
+        _tasks ??= new List<Task>(capacity: 4);
+        _tasks.Add(ContinueSilently(task));
+    }
+
+    public ValueTask AwaitAsync(FlowContext flow)
+    {
+        ArgumentNullException.ThrowIfNull(flow);
+
+        var tasks = _tasks;
+        if (tasks is null || tasks.Count == 0)
+        {
+            return default;
+        }
+
+        var remainingMs = GetRemainingBudgetMs(flow.TimeProvider, flow.Deadline);
+        if (remainingMs <= 0)
+        {
+            return default;
+        }
+
+        var waitMs = _maxExtraWaitMs;
+        if (waitMs <= 0)
+        {
+            return default;
+        }
+
+        if (waitMs > remainingMs)
+        {
+            waitMs = remainingMs;
+        }
+
+        var all = Task.WhenAll(tasks);
+        if (all.IsCompleted)
+        {
+            return default;
+        }
+
+        return AwaitWithCapAsync(all, flow.TimeProvider, waitMs);
+
+        static async ValueTask AwaitWithCapAsync(Task all, TimeProvider timeProvider, int waitMs)
+        {
+            var completed = await Task.WhenAny(
+                    all,
+                    Task.Delay(TimeSpan.FromMilliseconds(waitMs), timeProvider, CancellationToken.None))
+                .ConfigureAwait(false);
+
+            if (ReferenceEquals(completed, all))
+            {
+                await all.ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static Task ContinueSilently(Task task)
+    {
+        if (task.IsCompleted)
+        {
+            if (task.IsFaulted)
+            {
+                _ = task.Exception;
+            }
+
+            return Task.CompletedTask;
+        }
+
+        return task.ContinueWith(
+            static (t, _) =>
+            {
+                if (t.IsFaulted)
+                {
+                    _ = t.Exception;
+                }
+            },
+            state: null,
+            cancellationToken: CancellationToken.None,
+            continuationOptions: TaskContinuationOptions.ExecuteSynchronously,
+            scheduler: TaskScheduler.Default);
+    }
+
+    private static int GetRemainingBudgetMs(TimeProvider time, DateTimeOffset deadline)
+    {
+        var remaining = deadline - time.GetUtcNow();
+        var ms = (long)remaining.TotalMilliseconds;
+        if (ms >= int.MaxValue)
+        {
+            return int.MaxValue;
+        }
+
+        return (int)ms;
     }
 }
