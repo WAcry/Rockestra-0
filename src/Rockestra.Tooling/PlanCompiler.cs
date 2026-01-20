@@ -839,6 +839,11 @@ public static class PlanCompiler
             }
 
             var maxTimeoutMsHard = guardrails?.SafetyBudgets?.MaxTimeoutMsHard;
+            if (maxTimeoutMsHard is not null && policy.TimeoutMs == 0)
+            {
+                policy = policy.WithTimeoutMs(maxTimeoutMsHard.Value);
+            }
+
             if (maxTimeoutMsHard is not null && policy.TimeoutMs > maxTimeoutMsHard.Value)
             {
                 diagnostics.Add(new PlanDiagnostic(
@@ -1232,6 +1237,11 @@ public static class PlanCompiler
             }
 
             var maxTimeoutMsHard = guardrails?.SafetyBudgets?.MaxTimeoutMsHard;
+            if (maxTimeoutMsHard is not null && policy.TimeoutMs == 0)
+            {
+                policy = policy.WithTimeoutMs(maxTimeoutMsHard.Value);
+            }
+
             if (maxTimeoutMsHard is not null && policy.TimeoutMs > maxTimeoutMsHard.Value)
             {
                 diagnostics.Add(new PlanDiagnostic(
