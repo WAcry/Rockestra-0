@@ -140,7 +140,7 @@ public sealed class SlotGovernanceTests
 
         Assert.True(outcome.IsOk);
         Assert.Equal(OutcomeKind.Skipped, outcome.Value[0].Outcome.Kind);
-        Assert.Equal("gate_out", outcome.Value[0].Outcome.Code);
+        Assert.Equal(OutcomeCodes.GateOut, outcome.Value[0].Outcome.Code);
         Assert.Equal(0, mod.Executions);
     }
 
@@ -195,8 +195,8 @@ public sealed class SlotGovernanceTests
         Assert.Equal(2, outcome.Value.Length);
         Assert.True(outcome.Value[0].Outcome.IsOk || outcome.Value[1].Outcome.IsOk);
         Assert.True(
-            outcome.Value[0].Outcome.Code == "bulkhead_rejected" ||
-            outcome.Value[1].Outcome.Code == "bulkhead_rejected");
+            outcome.Value[0].Outcome.Code == OutcomeCodes.BulkheadRejected ||
+            outcome.Value[1].Outcome.Code == OutcomeCodes.BulkheadRejected);
     }
 
     [Fact]
@@ -251,7 +251,7 @@ public sealed class SlotGovernanceTests
 
         Assert.True(outcome.IsOk);
         Assert.Equal(OutcomeKind.Timeout, outcome.Value[0].Outcome.Kind);
-        Assert.Equal("timeout", outcome.Value[0].Outcome.Code);
+        Assert.Equal(OutcomeCodes.Timeout, outcome.Value[0].Outcome.Code);
     }
 
     [Fact]
@@ -306,7 +306,7 @@ public sealed class SlotGovernanceTests
 
         Assert.True(outcome.IsOk);
         Assert.Equal(OutcomeKind.Timeout, outcome.Value[0].Outcome.Kind);
-        Assert.Equal("deadline_timeout", outcome.Value[0].Outcome.Code);
+        Assert.Equal(OutcomeCodes.DeadlineTimeout, outcome.Value[0].Outcome.Code);
     }
 
     [Fact]
@@ -554,7 +554,7 @@ public sealed class SlotGovernanceTests
         var outcome = await outcomeTask.WaitAsync(TimeSpan.FromSeconds(1));
 
         Assert.Equal(OutcomeKind.Timeout, outcome.Kind);
-        Assert.Equal("timeout", outcome.Code);
+        Assert.Equal(OutcomeCodes.Timeout, outcome.Code);
     }
 
     [Fact]
@@ -607,7 +607,7 @@ public sealed class SlotGovernanceTests
         var outcome = await outcomeTask.WaitAsync(TimeSpan.FromSeconds(1));
 
         Assert.Equal(OutcomeKind.Timeout, outcome.Kind);
-        Assert.Equal("deadline_timeout", outcome.Code);
+        Assert.Equal(OutcomeCodes.DeadlineTimeout, outcome.Code);
     }
 
     [Fact]

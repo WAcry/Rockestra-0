@@ -351,7 +351,7 @@ public static class PipelineSlotPlan
                 return new ValueTask<Outcome<TOut>>(inputKind == OutcomeKind.Fallback ? Outcome<TOut>.Fallback(value) : Outcome<TOut>.Ok(value));
             }
 
-            return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Skipped("gate_out"));
+            return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Skipped(OutcomeCodes.GateOut));
         }
 
         if (isShadow && !ShadowExecution.IsSampled(shadow, attrs))
@@ -379,7 +379,7 @@ public static class PipelineSlotPlan
                 return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Skipped(ShadowExecution.BudgetExceededCode));
             }
 
-            return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Skipped("deadline_exceeded"));
+            return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Skipped(OutcomeCodes.DeadlineExceeded));
         }
 
         var desiredTimeoutMs = (isShadow && shadow.TimeoutMs > 0) ? shadow.TimeoutMs : policy.TimeoutMs;
@@ -1383,7 +1383,7 @@ public static class PipelineSlotPlan
             slotBulkhead = exec.Bulkheads.GetOrAdd($"slot:{slotId}", slotMaxConcurrency);
             if (!slotBulkhead.TryAcquire())
             {
-                return (Task.FromResult(Outcome<TOut>.Rejected("bulkhead_rejected")), AttemptCts: null);
+                return (Task.FromResult(Outcome<TOut>.Rejected(OutcomeCodes.BulkheadRejected)), AttemptCts: null);
             }
 
             var limitKey = policy.Bulkhead.LimitKey;
@@ -1393,7 +1393,7 @@ public static class PipelineSlotPlan
                 if (!limitBulkhead.TryAcquire())
                 {
                     slotBulkhead.Release();
-                    return (Task.FromResult(Outcome<TOut>.Rejected("bulkhead_rejected")), AttemptCts: null);
+                    return (Task.FromResult(Outcome<TOut>.Rejected(OutcomeCodes.BulkheadRejected)), AttemptCts: null);
                 }
             }
         }
@@ -1519,7 +1519,7 @@ public static class PipelineSlotPlan
             slotBulkhead = exec.Bulkheads.GetOrAdd($"slot:{slotId}", slotMaxConcurrency);
             if (!slotBulkhead.TryAcquire())
             {
-                return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Rejected("bulkhead_rejected"));
+                return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Rejected(OutcomeCodes.BulkheadRejected));
             }
 
             var limitKey = policy.Bulkhead.LimitKey;
@@ -1529,7 +1529,7 @@ public static class PipelineSlotPlan
                 if (!limitBulkhead.TryAcquire())
                 {
                     slotBulkhead.Release();
-                    return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Rejected("bulkhead_rejected"));
+                    return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Rejected(OutcomeCodes.BulkheadRejected));
                 }
             }
         }
@@ -1652,10 +1652,10 @@ public static class PipelineSlotPlan
     {
         if (desiredTimeoutMs <= 0 || desiredTimeoutMs > remainingMs)
         {
-            return (remainingMs, "deadline_timeout");
+            return (remainingMs, OutcomeCodes.DeadlineTimeout);
         }
 
-        return (desiredTimeoutMs, "timeout");
+        return (desiredTimeoutMs, OutcomeCodes.Timeout);
     }
 
     private static int ComputeMaxAttemptsTotal(CallPolicy policy)

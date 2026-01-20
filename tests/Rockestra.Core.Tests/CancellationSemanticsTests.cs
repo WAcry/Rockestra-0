@@ -349,7 +349,7 @@ public sealed class CancellationSemanticsTests
 
         Assert.True(outcome.IsOk);
         Assert.Equal(OutcomeKind.Timeout, outcome.Value[0].Outcome.Kind);
-        Assert.Equal("timeout", outcome.Value[0].Outcome.Code);
+        Assert.Equal(OutcomeCodes.Timeout, outcome.Value[0].Outcome.Code);
 
         Assert.True(module.WaitForCancellation(TimeSpan.FromSeconds(5)));
     }
@@ -404,7 +404,7 @@ public sealed class CancellationSemanticsTests
         var outcome = await outcomeTask.WaitAsync(TimeSpan.FromSeconds(1));
 
         Assert.Equal(OutcomeKind.Timeout, outcome.Kind);
-        Assert.Equal("timeout", outcome.Code);
+        Assert.Equal(OutcomeCodes.Timeout, outcome.Code);
 
         Assert.True(module.WaitForCancellation(TimeSpan.FromSeconds(5)));
     }
@@ -473,7 +473,7 @@ public sealed class CancellationSemanticsTests
 
         Assert.True(outcome.IsOk);
         Assert.Equal(OutcomeKind.Timeout, outcome.Value[0].Outcome.Kind);
-        Assert.Equal("timeout", outcome.Value[0].Outcome.Code);
+        Assert.Equal(OutcomeCodes.Timeout, outcome.Value[0].Outcome.Code);
     }
 
     [Fact]
@@ -533,7 +533,7 @@ public sealed class CancellationSemanticsTests
         var outcome = await outcomeTask.WaitAsync(TimeSpan.FromSeconds(1));
 
         Assert.Equal(OutcomeKind.Timeout, outcome.Kind);
-        Assert.Equal("timeout", outcome.Code);
+        Assert.Equal(OutcomeCodes.Timeout, outcome.Code);
     }
 
     [Fact]

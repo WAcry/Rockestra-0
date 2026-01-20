@@ -99,7 +99,7 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                     callId,
                     moduleTypeId,
                     latencyMs: 0,
-                    Outcome<TOut>.Skipped("disabled"));
+                    Outcome<TOut>.Skipped(OutcomeCodes.Disabled));
                 continue;
             }
 
@@ -111,7 +111,7 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                     callId,
                     moduleTypeId,
                     latencyMs: 0,
-                    Outcome<TOut>.Skipped("gate_out"));
+                    Outcome<TOut>.Skipped(OutcomeCodes.GateOut));
                 continue;
             }
 
@@ -134,7 +134,7 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                     callId,
                     moduleTypeId,
                     latencyMs: 0,
-                    Outcome<TOut>.Skipped(isShadow ? ShadowExecution.BudgetExceededCode : "deadline_exceeded"));
+                    Outcome<TOut>.Skipped(isShadow ? ShadowExecution.BudgetExceededCode : OutcomeCodes.DeadlineExceeded));
                 continue;
             }
 
@@ -558,10 +558,10 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
         {
             if (desiredTimeoutMs <= 0 || desiredTimeoutMs > remainingMs)
             {
-                return (remainingMs, "deadline_timeout");
+                return (remainingMs, OutcomeCodes.DeadlineTimeout);
             }
 
-            return (desiredTimeoutMs, "timeout");
+            return (desiredTimeoutMs, OutcomeCodes.Timeout);
         }
 
         static int ComputeMaxAttemptsTotal(CallPolicy policy)
@@ -614,7 +614,7 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             {
                 if (!slotBulkheadLimiter.TryAcquire())
                 {
-                    return (Task.FromResult(Outcome<TOut>.Rejected("bulkhead_rejected")), AttemptCts: null);
+                    return (Task.FromResult(Outcome<TOut>.Rejected(OutcomeCodes.BulkheadRejected)), AttemptCts: null);
                 }
 
                 acquiredSlotBulkhead = slotBulkheadLimiter;
@@ -625,7 +625,7 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                 if (!limitBulkheadLimiter.TryAcquire())
                 {
                     acquiredSlotBulkhead?.Release();
-                    return (Task.FromResult(Outcome<TOut>.Rejected("bulkhead_rejected")), AttemptCts: null);
+                    return (Task.FromResult(Outcome<TOut>.Rejected(OutcomeCodes.BulkheadRejected)), AttemptCts: null);
                 }
 
                 acquiredLimitBulkhead = limitBulkheadLimiter;
@@ -1482,7 +1482,7 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             {
                 if (!slotBulkheadLimiter.TryAcquire())
                 {
-                    return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Rejected("bulkhead_rejected"));
+                    return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Rejected(OutcomeCodes.BulkheadRejected));
                 }
 
                 acquiredSlotBulkhead = slotBulkheadLimiter;
@@ -1493,7 +1493,7 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                 if (!limitBulkheadLimiter.TryAcquire())
                 {
                     acquiredSlotBulkhead?.Release();
-                    return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Rejected("bulkhead_rejected"));
+                    return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Rejected(OutcomeCodes.BulkheadRejected));
                 }
 
                 acquiredLimitBulkhead = limitBulkheadLimiter;

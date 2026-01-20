@@ -2,11 +2,6 @@ namespace Rockestra.Core;
 
 public readonly struct Outcome<T>
 {
-    private const string DefaultCanceledCode = "canceled";
-    private const string DefaultRejectedCode = "rejected";
-    private const string DefaultSkippedCode = "skipped";
-    private const string DefaultTimeoutCode = "timeout";
-
     private readonly OutcomeKind _kind;
     private readonly string? _code;
     private readonly T _value;
@@ -79,28 +74,28 @@ public readonly struct Outcome<T>
 
     public static Outcome<T> Timeout(string? code = null)
     {
-        code ??= DefaultTimeoutCode;
+        code ??= OutcomeCodes.Timeout;
         ArgumentException.ThrowIfNullOrEmpty(code);
         return new Outcome<T>(OutcomeKind.Timeout, code, value: default!);
     }
 
     public static Outcome<T> Rejected(string? code = null)
     {
-        code ??= DefaultRejectedCode;
+        code ??= OutcomeCodes.Rejected;
         ArgumentException.ThrowIfNullOrEmpty(code);
         return new Outcome<T>(OutcomeKind.Rejected, code, value: default!);
     }
 
     public static Outcome<T> Skipped(string? code = null)
     {
-        code ??= DefaultSkippedCode;
+        code ??= OutcomeCodes.Skipped;
         ArgumentException.ThrowIfNullOrEmpty(code);
         return new Outcome<T>(OutcomeKind.Skipped, code, value: default!);
     }
 
     public static Outcome<T> Canceled(string? code = null)
     {
-        code ??= DefaultCanceledCode;
+        code ??= OutcomeCodes.Canceled;
         ArgumentException.ThrowIfNullOrEmpty(code);
         return new Outcome<T>(OutcomeKind.Canceled, code, value: default!);
     }

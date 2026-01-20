@@ -87,7 +87,7 @@ public sealed class ParallelSlotTests
         Assert.Equal("c2", results[1].CallId);
         Assert.Equal("add_2", results[1].ModuleTypeId);
         Assert.Equal(OutcomeKind.Skipped, results[1].Outcome.Kind);
-        Assert.Equal("disabled", results[1].Outcome.Code);
+        Assert.Equal(OutcomeCodes.Disabled, results[1].Outcome.Code);
 
         Assert.Equal("c3", results[2].CallId);
         Assert.Equal("add_2", results[2].ModuleTypeId);

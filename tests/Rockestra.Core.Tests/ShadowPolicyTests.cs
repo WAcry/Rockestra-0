@@ -114,7 +114,7 @@ public sealed class ShadowPolicyTests
 
         Assert.True(outcome.IsOk);
         Assert.Equal(OutcomeKind.Skipped, outcome.Value[0].Outcome.Kind);
-        Assert.Equal("shadow_not_sampled", outcome.Value[0].Outcome.Code);
+        Assert.Equal(OutcomeCodes.ShadowNotSampled, outcome.Value[0].Outcome.Code);
         Assert.Equal(0, module.Executions);
     }
 
@@ -244,7 +244,7 @@ public sealed class ShadowPolicyTests
 
         Assert.True(outcome.IsOk);
         Assert.Equal(OutcomeKind.Skipped, outcome.Value[0].Outcome.Kind);
-        Assert.Equal("shadow_budget_exceeded", outcome.Value[0].Outcome.Code);
+        Assert.Equal(OutcomeCodes.ShadowBudgetExceeded, outcome.Value[0].Outcome.Code);
         Assert.Equal(0, module.Executions);
     }
 
@@ -576,7 +576,7 @@ public sealed class ShadowPolicyTests
             var outcome = await host.ExecuteAsync<CallOutcome<int>[]>("f1", flow);
             Assert.True(outcome.IsOk);
             Assert.Equal(OutcomeKind.Skipped, outcome.Value[0].Outcome.Kind);
-            Assert.Equal("shadow_not_sampled", outcome.Value[0].Outcome.Code);
+            Assert.Equal(OutcomeCodes.ShadowNotSampled, outcome.Value[0].Outcome.Code);
         }
 
         Assert.Equal(0, module.Executions);

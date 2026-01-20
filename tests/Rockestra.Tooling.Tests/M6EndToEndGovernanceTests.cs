@@ -139,7 +139,7 @@ public sealed class M6EndToEndGovernanceTests
 
         Assert.True(outcome.IsOk);
         Assert.Equal(2, outcome.Value.Length);
-        Assert.Contains(outcome.Value, x => x.Outcome.Kind == OutcomeKind.Rejected && x.Outcome.Code == "bulkhead_rejected");
+        Assert.Contains(outcome.Value, x => x.Outcome.Kind == OutcomeKind.Rejected && x.Outcome.Code == OutcomeCodes.BulkheadRejected);
         Assert.Equal(1, mod.Executions);
     }
 
@@ -386,7 +386,7 @@ public sealed class M6EndToEndGovernanceTests
 
         Assert.True(outcome.IsOk);
         Assert.Equal(OutcomeKind.Timeout, outcome.Value[0].Outcome.Kind);
-        Assert.Equal("timeout", outcome.Value[0].Outcome.Code);
+        Assert.Equal(OutcomeCodes.Timeout, outcome.Value[0].Outcome.Code);
     }
 
     [Fact]
@@ -462,7 +462,7 @@ public sealed class M6EndToEndGovernanceTests
 
         Assert.True(outcome.IsOk);
         Assert.Equal(OutcomeKind.Timeout, outcome.Value[0].Outcome.Kind);
-        Assert.Equal("deadline_timeout", outcome.Value[0].Outcome.Code);
+        Assert.Equal(OutcomeCodes.DeadlineTimeout, outcome.Value[0].Outcome.Code);
     }
 
     private sealed class EmptyServiceProvider : IServiceProvider

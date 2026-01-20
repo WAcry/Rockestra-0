@@ -2,9 +2,9 @@ namespace Rockestra.Core;
 
 internal static class ShadowExecution
 {
-    public const string NotSampledCode = "shadow_not_sampled";
-    public const string BudgetExceededCode = "shadow_budget_exceeded";
-    public const string DeferredCode = "shadow_deferred";
+    public const string NotSampledCode = OutcomeCodes.ShadowNotSampled;
+    public const string BudgetExceededCode = OutcomeCodes.ShadowBudgetExceeded;
+    public const string DeferredCode = OutcomeCodes.ShadowDeferred;
 
     public static bool IsSampled(in ShadowPolicy shadow, IFlowAttributes attrs)
     {
