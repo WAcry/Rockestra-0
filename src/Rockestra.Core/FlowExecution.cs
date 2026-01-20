@@ -12,8 +12,8 @@ internal sealed class FlowExecution
 
     public ShadowTaskStore Shadows => _shadows ??= new ShadowTaskStore();
 
-    public ValueTask AwaitDeferredShadowsAsync(FlowContext flow)
-        => _shadows is null ? default : _shadows.AwaitAsync(flow);
+    public ValueTask AwaitDeferredShadowsAsync(FlowContext flow, CancellationTokenSource engineCts)
+        => _shadows is null ? default : _shadows.AwaitAsync(flow, engineCts);
 }
 
 internal sealed class BulkheadStore
@@ -224,31 +224,15 @@ internal sealed class ShadowTaskStore
         _tasks.Add(ContinueSilently(task));
     }
 
-    public ValueTask AwaitAsync(FlowContext flow)
+    public ValueTask AwaitAsync(FlowContext flow, CancellationTokenSource engineCts)
     {
         ArgumentNullException.ThrowIfNull(flow);
+        ArgumentNullException.ThrowIfNull(engineCts);
 
         var tasks = _tasks;
         if (tasks is null || tasks.Count == 0)
         {
             return default;
-        }
-
-        var remainingMs = GetRemainingBudgetMs(flow.TimeProvider, flow.Deadline);
-        if (remainingMs <= 0)
-        {
-            return default;
-        }
-
-        var waitMs = _maxExtraWaitMs;
-        if (waitMs <= 0)
-        {
-            return default;
-        }
-
-        if (waitMs > remainingMs)
-        {
-            waitMs = remainingMs;
         }
 
         var all = Task.WhenAll(tasks);
@@ -257,19 +241,60 @@ internal sealed class ShadowTaskStore
             return default;
         }
 
-        return AwaitWithCapAsync(all, flow.TimeProvider, waitMs);
-
-        static async ValueTask AwaitWithCapAsync(Task all, TimeProvider timeProvider, int waitMs)
+        var capMs = _maxExtraWaitMs;
+        if (capMs <= 0)
         {
-            var completed = await Task.WhenAny(
-                    all,
-                    Task.Delay(TimeSpan.FromMilliseconds(waitMs), timeProvider, CancellationToken.None))
-                .ConfigureAwait(false);
+            return default;
+        }
 
-            if (ReferenceEquals(completed, all))
+        var remainingMs = GetRemainingBudgetMs(flow.TimeProvider, flow.Deadline);
+        if (remainingMs <= 0)
+        {
+            capMs = 0;
+        }
+        else if (capMs > remainingMs)
+        {
+            capMs = remainingMs;
+        }
+
+        return AwaitWithCapAndCancelAsync(all, engineCts, flow.TimeProvider, capMs);
+
+        static async ValueTask AwaitWithCapAndCancelAsync(Task all, CancellationTokenSource engineCts, TimeProvider timeProvider, int capMs)
+        {
+            if (capMs > 0)
             {
-                await all.ConfigureAwait(false);
+                try
+                {
+                    await all
+                        .WaitAsync(TimeSpan.FromMilliseconds(capMs), timeProvider, CancellationToken.None)
+                        .ConfigureAwait(false);
+                    return;
+                }
+                catch (TimeoutException)
+                {
+                }
+                catch (OperationCanceledException)
+                {
+                }
+
+                if (all.IsCompleted)
+                {
+                    return;
+                }
             }
+
+            if (!engineCts.IsCancellationRequested)
+            {
+                try
+                {
+                    engineCts.Cancel();
+                }
+                catch
+                {
+                }
+            }
+
+            await all.ConfigureAwait(false);
         }
     }
 
