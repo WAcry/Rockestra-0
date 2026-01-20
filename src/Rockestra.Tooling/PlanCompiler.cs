@@ -142,7 +142,8 @@ public static class PlanCompiler
         FlowRegistry registry,
         ModuleCatalog catalog,
         string? blueprintVersion = null,
-        ISlotGuardrailsProvider? guardrailsProvider = null)
+        ISlotGuardrailsProvider? guardrailsProvider = null,
+        OverlaySelectorInput? selectorInput = null)
     {
         ArgumentNullException.ThrowIfNull(bundle);
         ArgumentNullException.ThrowIfNull(registry);
@@ -164,10 +165,9 @@ public static class PlanCompiler
         }
 
         ValidateRegistryReferences(bundle, registry, diagnostics);
-        ValidateUnsupportedOverlaySelectors(bundle, diagnostics);
 
+        var overlays = SelectOverlays(bundle.Overlays, selectorInput, diagnostics);
         var builder = new PlanInstanceBuilder();
-        var overlays = bundle.Overlays;
 
         foreach (var flowId in baseArtifact.Flows.Keys.OrderBy(static x => x, StringComparer.Ordinal))
         {
@@ -220,7 +220,11 @@ public static class PlanCompiler
             return new PlanCompilationResult(plan: null, diagnostics);
         }
 
-        var artifactHash = ArtifactBundleJson.ComputeCanonicalSha256Hex(bundle);
+        var effectiveBundle = ReferenceEquals(overlays, bundle.Overlays)
+            ? bundle
+            : new ArtifactBundle(bundle.Base, overlays);
+
+        var artifactHash = ArtifactBundleJson.ComputeCanonicalSha256Hex(effectiveBundle);
         var engineVersion = ToolingInfo.Version;
         var planId = ComputePlanId(resolvedBlueprintVersion, artifactHash, engineVersion);
         var metadata = new PlanMetadata(
@@ -233,31 +237,72 @@ public static class PlanCompiler
         return new PlanCompilationResult(builder.Build(metadata), diagnostics);
     }
 
-    private static void ValidateUnsupportedOverlaySelectors(ArtifactBundle bundle, List<PlanDiagnostic> diagnostics)
+    private static IReadOnlyList<ArtifactOverlay>? SelectOverlays(
+        IReadOnlyList<ArtifactOverlay>? overlays,
+        OverlaySelectorInput? selectorInput,
+        List<PlanDiagnostic> diagnostics)
     {
-        var overlays = bundle.Overlays;
-        if (overlays is null)
+        if (overlays is null || overlays.Count == 0)
         {
-            return;
+            return overlays;
         }
+
+        var hasSelector = false;
+        for (var i = 0; i < overlays.Count; i++)
+        {
+            if (overlays[i].Selector is not null)
+            {
+                hasSelector = true;
+                break;
+            }
+        }
+
+        if (!hasSelector)
+        {
+            return overlays;
+        }
+
+        var selected = new List<ArtifactOverlay>(overlays.Count);
 
         for (var i = 0; i < overlays.Count; i++)
         {
-            var selector = overlays[i].Selector;
-            if (selector is null)
+            var overlay = overlays[i];
+
+            if (overlay.Selector is null)
+            {
+                selected.Add(overlay);
+                continue;
+            }
+
+            if (!OverlaySelectorSchema.TryParse(
+                    overlay.Selector.Value,
+                    $"$.overlays[{i}].selector",
+                    CodeUnsupportedOverlaySelector,
+                    AddSelectorDiagnostic,
+                    out var selector))
             {
                 continue;
             }
 
-            var overlayId = overlays[i].OverlayId;
-            var overlayIdLabel = string.IsNullOrEmpty(overlayId) ? "unknown" : overlayId;
+            if (selectorInput is null)
+            {
+                continue;
+            }
 
-            diagnostics.Add(new PlanDiagnostic(
-                Severity: PlanDiagnosticSeverity.Error,
-                Code: CodeUnsupportedOverlaySelector,
-                Message: $"overlay.selector is not supported yet. overlay_id='{overlayIdLabel}'.",
-                Path: $"$.overlays[{i}].selector"));
+            if (OverlaySelectorEvaluator.IsMatch(selector, selectorInput))
+            {
+                selected.Add(overlay);
+            }
         }
+
+        return selected.Count == 0 ? null : selected;
+
+        void AddSelectorDiagnostic(string path, string code, string message)
+            => diagnostics.Add(new PlanDiagnostic(
+                Severity: PlanDiagnosticSeverity.Error,
+                Code: code,
+                Message: message,
+                Path: path));
     }
 
     private static void ValidateRegistryReferences(

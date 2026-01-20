@@ -321,10 +321,12 @@ public static class ArtifactValidator
 
             if (overlay.Selector is not null)
             {
-                diagnostics.Add(Error(
-                    CodeUnsupportedOverlaySelector,
+                _ = OverlaySelectorSchema.TryParse(
+                    overlay.Selector.Value,
                     $"{overlayPath}.selector",
-                    "overlay.selector is not supported yet. Remove it until selector semantics are implemented."));
+                    CodeUnsupportedOverlaySelector,
+                    AddSelectorDiagnostic,
+                    out _);
             }
 
             if (overlay.Flows is null)
@@ -393,6 +395,9 @@ public static class ArtifactValidator
                 }
             }
         }
+
+        void AddSelectorDiagnostic(string path, string code, string message)
+            => diagnostics.Add(Error(code, path, message));
     }
 
     private static void ValidateOverlaySlot(

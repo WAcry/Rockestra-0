@@ -102,6 +102,60 @@ public sealed class ValidateCommandTests
     }
 
     [Fact]
+    public void Validate_accepts_supported_overlay_selector_schema()
+    {
+        var bundlePath = WriteTempJson("""
+        {
+          "base": {
+            "format_version": 1,
+            "artifact_id": "a1",
+            "flows": {
+              "f1": {
+                "slots": {
+                  "cg": {
+                    "calls": [
+                      { "call_id": "c1", "use": "add", "enabled": true }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "overlays": [
+            {
+              "layer": "experiment",
+              "overlay_id": "o1",
+              "selector": { "experiment_layer": "exp1", "variant": "treatment" },
+              "flows": {
+                "f1": {
+                  "slots": {
+                    "cg": {
+                      "call_overrides": {
+                        "c1": { "enabled": false }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+        """);
+
+        try
+        {
+            var (exitCode, stderr) = Run("validate", bundlePath);
+
+            Assert.Equal(0, exitCode);
+            Assert.True(string.IsNullOrEmpty(stderr), stderr);
+        }
+        finally
+        {
+            TryDelete(bundlePath);
+        }
+    }
+
+    [Fact]
     public void Validate_output_is_overlay_order_insensitive()
     {
         var bundlePath1 = WriteTempJson("""
