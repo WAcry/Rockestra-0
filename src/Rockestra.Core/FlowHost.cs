@@ -19,6 +19,7 @@ public sealed class FlowHost
         ArgumentException.ThrowIfNullOrEmpty(flowId);
         ArgumentNullException.ThrowIfNull(flowContext);
 
+        var (slotPlans, planMetadata) = CaptureRequestPlanSnapshot(flowContext);
         var flow = _flows.Get<TOut>(flowId);
 
         CancellationTokenSource? engineCts = null;
@@ -34,9 +35,10 @@ public sealed class FlowHost
                 cancellationToken: engineCts.Token,
                 deadline: flowContext.Deadline,
                 timeProvider: flowContext.TimeProvider,
-                slotPlans: flowContext.SlotPlans)
+                slotPlans: slotPlans)
             {
                 Sink = flowContext.Sink,
+                PlanMetadata = planMetadata,
             };
 
             exec = new FlowExecution();
@@ -200,6 +202,25 @@ public sealed class FlowHost
             }
 
             return outcome;
+        }
+
+        static (ISlotPlanProvider SlotPlans, PlanMetadata PlanMetadata) CaptureRequestPlanSnapshot(FlowContext flowContext)
+        {
+            var slotPlans = flowContext.SlotPlans;
+            var planMetadata = flowContext.PlanMetadata;
+
+            if (slotPlans is PlanManager planManager)
+            {
+                var planInstance = planManager.Active;
+                return (planInstance, planInstance.Metadata);
+            }
+
+            if (slotPlans is PlanInstance planInstance2)
+            {
+                return (slotPlans, planInstance2.Metadata);
+            }
+
+            return (slotPlans, planMetadata);
         }
     }
 }

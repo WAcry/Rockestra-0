@@ -415,6 +415,7 @@ public static class PipelineSlotPlan
                     slotPlans: flow.SlotPlans)
                 {
                     Sink = flow.Sink,
+                    PlanMetadata = flow.PlanMetadata,
                 };
 
                 var shadowOutcomeTask = ExecuteCoreWithRetryAsync<TArgs, TIn, TOut>(flowId, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, shadowFlow, modules, exec, remainingMs);

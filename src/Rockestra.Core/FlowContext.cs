@@ -2,6 +2,8 @@ namespace Rockestra.Core;
 
 public sealed class FlowContext
 {
+    private PlanMetadata _planMetadata = PlanMetadata.Empty;
+
     public FlowContext(
         IServiceProvider services,
         CancellationToken cancellationToken,
@@ -52,7 +54,45 @@ public sealed class FlowContext
 
     public ISlotPlanProvider SlotPlans { get; }
 
+    public PlanMetadata PlanMetadata
+    {
+        get => _planMetadata;
+        init
+        {
+            ValidatePlanMetadata(value);
+            _planMetadata = value;
+        }
+    }
+
     public IRockestraSink? Sink { get; init; }
+
+    private static void ValidatePlanMetadata(in PlanMetadata metadata)
+    {
+        ArgumentNullException.ThrowIfNull(metadata.PlanId, $"{nameof(metadata)}.{nameof(PlanMetadata.PlanId)}");
+        ArgumentNullException.ThrowIfNull(metadata.ArtifactHash, $"{nameof(metadata)}.{nameof(PlanMetadata.ArtifactHash)}");
+        ArgumentNullException.ThrowIfNull(metadata.BlueprintVersion, $"{nameof(metadata)}.{nameof(PlanMetadata.BlueprintVersion)}");
+        ArgumentNullException.ThrowIfNull(metadata.EngineVersion, $"{nameof(metadata)}.{nameof(PlanMetadata.EngineVersion)}");
+
+        if (metadata.PlanId.Length == 0)
+        {
+            throw new ArgumentException("PlanId must not be empty.", $"{nameof(metadata)}.{nameof(PlanMetadata.PlanId)}");
+        }
+
+        if (metadata.ArtifactHash.Length == 0)
+        {
+            throw new ArgumentException("ArtifactHash must not be empty.", $"{nameof(metadata)}.{nameof(PlanMetadata.ArtifactHash)}");
+        }
+
+        if (metadata.BlueprintVersion.Length == 0)
+        {
+            throw new ArgumentException("BlueprintVersion must not be empty.", $"{nameof(metadata)}.{nameof(PlanMetadata.BlueprintVersion)}");
+        }
+
+        if (metadata.EngineVersion.Length == 0)
+        {
+            throw new ArgumentException("EngineVersion must not be empty.", $"{nameof(metadata)}.{nameof(PlanMetadata.EngineVersion)}");
+        }
+    }
 
     private sealed class EmptySlotPlanProvider : ISlotPlanProvider
     {

@@ -212,6 +212,7 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                         slotPlans: _flow.SlotPlans)
                     {
                         Sink = _flow.Sink,
+                        PlanMetadata = _flow.PlanMetadata,
                     };
 
                     var shadowOutcomeTask = ExecuteWithRetryAsync(
