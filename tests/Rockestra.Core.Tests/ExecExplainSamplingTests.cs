@@ -124,6 +124,32 @@ public sealed class ExecExplainSamplingTests
         Assert.Equal(ExplainLevel.Standard, explain.Level);
     }
 
+    [Fact]
+    public void Activity_all_data_and_recorded_allows_full()
+    {
+        const string hashAttr = "user_id";
+        const string salt = "exec_explain_exp_a";
+
+        using var source = new ActivitySource($"Rockestra.Core.Tests.ExecExplainSampling.{Guid.NewGuid():N}");
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = s => ReferenceEquals(s, source),
+            SampleUsingParentId = static (ref ActivityCreationOptions<string> _) => ActivitySamplingResult.AllDataAndRecorded,
+            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+        };
+        ActivitySource.AddActivityListener(listener);
+
+        using var activity = source.StartActivity("test") ?? throw new InvalidOperationException("Expected an Activity to be created.");
+        Assert.True(activity.Recorded);
+        Assert.True(activity.IsAllDataRequested);
+
+        var flow = CreateFlow(attrs: new TestFlowAttributes(new Dictionary<string, string> { [hashAttr] = "user-1" }));
+        Assert.True(flow.TryEnableExecExplainDeterministicSampling(ExplainLevel.Full, sampleRate: 100, hashAttr, salt));
+
+        Assert.True(flow.TryGetExecExplain(out var explain));
+        Assert.Equal(ExplainLevel.Full, explain.Level);
+    }
+
     private static void AssertDeterministicSampling(string hashAttr, string salt, int sampleRate, string subject, bool expectedSampled)
     {
         var expectedBucket = ComputeBucket100(salt, subject);
@@ -198,4 +224,3 @@ public sealed class ExecExplainSamplingTests
         return hash;
     }
 }
-

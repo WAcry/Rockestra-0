@@ -309,6 +309,51 @@ internal sealed class ExecExplainSink : IRockestraSink
         node.SetShadowDecision(decision, reason);
     }
 
+    internal bool TryRecordUserEvidence(string slotId, string nodeId, ExecExplainNodeKind nodeKind, string key, in ExecExplainUserEvidenceValue value)
+    {
+        if (_explain.Level < ExplainLevel.Full)
+        {
+            return false;
+        }
+
+        if (string.IsNullOrEmpty(slotId) || string.IsNullOrEmpty(nodeId))
+        {
+            return false;
+        }
+
+        ArgumentException.ThrowIfNullOrEmpty(key);
+
+        if (!TryGetNode(slotId, nodeId, nodeKind, out var node))
+        {
+            return false;
+        }
+
+        node.TryAddUserEvidence(key, in value);
+        return true;
+    }
+
+    internal bool TrySetNestedExecExplain(string slotId, string nodeId, ExecExplainNodeKind nodeKind, ExecutionExplain nestedExplain)
+    {
+        if (_explain.Level < ExplainLevel.Full)
+        {
+            return false;
+        }
+
+        if (string.IsNullOrEmpty(slotId) || string.IsNullOrEmpty(nodeId))
+        {
+            return false;
+        }
+
+        ArgumentNullException.ThrowIfNull(nestedExplain);
+
+        if (!TryGetNode(slotId, nodeId, nodeKind, out var node))
+        {
+            return false;
+        }
+
+        return node.TrySetNestedExecExplain(nestedExplain);
+    }
+
     private bool TryGetNode(string slotId, string nodeId, ExecExplainNodeKind kind, out ExecExplainNode node)
     {
         if (_nodes.TryGetValue(new NodeKey(slotId, nodeId, kind), out node!))

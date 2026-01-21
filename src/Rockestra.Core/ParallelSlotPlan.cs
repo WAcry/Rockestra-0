@@ -82,7 +82,7 @@ internal interface IParallelSlotCall<in TIn, TOut>
     string ModuleTypeId { get; }
     bool Enabled { get; }
     CallPolicy Policy { get; }
-    ValueTask<Outcome<TOut>> ExecuteAsync(TIn input, FlowContext flow, ModuleCatalog modules, CancellationToken cancellationToken);
+    ValueTask<Outcome<TOut>> ExecuteAsync(string slotId, TIn input, FlowContext flow, ModuleCatalog modules, CancellationToken cancellationToken);
 }
 
 internal sealed class ParallelSlotCall<TArgs, TIn, TOut> : IParallelSlotCall<TIn, TOut>
@@ -111,11 +111,13 @@ internal sealed class ParallelSlotCall<TArgs, TIn, TOut> : IParallelSlotCall<TIn
 
     public CallPolicy Policy => _policy;
 
-    public ValueTask<Outcome<TOut>> ExecuteAsync(TIn input, FlowContext flow, ModuleCatalog modules, CancellationToken cancellationToken)
+    public ValueTask<Outcome<TOut>> ExecuteAsync(string slotId, TIn input, FlowContext flow, ModuleCatalog modules, CancellationToken cancellationToken)
     {
         var entry = modules.Get<TArgs, TIn, TOut>(_moduleTypeId);
 
         var ctx = new ModuleContext<TArgs, TIn>(
+            slotId,
+            ExecExplainNodeKind.Call,
             callId: _callId,
             moduleTypeId: _moduleTypeId,
             args: _args,

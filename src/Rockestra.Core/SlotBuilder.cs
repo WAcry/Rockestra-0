@@ -866,6 +866,7 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             var attemptCts = ctsPool.Get(timeout);
 
             var task = ExecuteWithTimeoutAsync(
+                slotId,
                 call,
                 input,
                 flow,
@@ -1756,10 +1757,11 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             var ctsPool = CancellationTokenSourcePool.Create(flow.TimeProvider);
             var timeout = timeoutMs <= 0 ? TimeSpan.Zero : TimeSpan.FromMilliseconds(timeoutMs);
             var attemptCts = ctsPool.Get(timeout);
-            return ExecuteWithTimeoutAsync(call, input, flow, modules, attemptCts, timeoutCode, ctsPool, acquiredSlotBulkhead, acquiredLimitBulkhead, returnAttemptCtsToPool: true);
+            return ExecuteWithTimeoutAsync(slotId, call, input, flow, modules, attemptCts, timeoutCode, ctsPool, acquiredSlotBulkhead, acquiredLimitBulkhead, returnAttemptCtsToPool: true);
         }
 
         static ValueTask<Outcome<TOut>> ExecuteWithTimeoutAsync(
+            string slotId,
             IParallelSlotCall<TIn, TOut> call,
             TIn input,
             FlowContext flow,
@@ -1781,7 +1783,7 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                         attemptCts);
                 }
 
-                var task = call.ExecuteAsync(input, flow, modules, attemptCts.Token);
+                var task = call.ExecuteAsync(slotId, input, flow, modules, attemptCts.Token);
                 if (task.IsCompletedSuccessfully)
                 {
                     flowCancellationRegistration.Dispose();

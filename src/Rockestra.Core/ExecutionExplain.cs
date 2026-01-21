@@ -319,6 +319,13 @@ internal sealed class ExecExplainNode
     private int _maxAttemptOrdinal;
     private int _droppedAttempts;
 
+    private ExecExplainUserEvidenceEntry[]? _userEvidenceEntries;
+    private int _userEvidenceCount;
+    private int _droppedUserEvidence;
+
+    private ExecutionExplain? _nestedExecExplain;
+    private int _droppedNestedExecExplain;
+
     public ExecExplainNode(
         ExecExplainNodeKind nodeKind,
         string id,
@@ -403,6 +410,12 @@ internal sealed class ExecExplainNode
     public ReadOnlySpan<AttemptRecord> Attempts => _attempts;
 
     public int MaxAttemptOrdinal => Volatile.Read(ref _maxAttemptOrdinal);
+
+    public int DroppedUserEvidence => Volatile.Read(ref _droppedUserEvidence);
+
+    public int DroppedNestedExecExplain => Volatile.Read(ref _droppedNestedExecExplain);
+
+    public ExecutionExplain? NestedExecExplain => Volatile.Read(ref _nestedExecExplain);
 
     public void SetEnabled(bool enabled) => Volatile.Write(ref _enabled, enabled ? 1 : 0);
 
@@ -519,6 +532,64 @@ internal sealed class ExecExplainNode
         attempt.Kind = kind;
         attempt.StartTimestamp = startTimestamp;
         attempt.Started = true;
+    }
+
+    public void TryAddUserEvidence(string key, in ExecExplainUserEvidenceValue value)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(key);
+
+        var entries = Volatile.Read(ref _userEvidenceEntries);
+        if (entries is null)
+        {
+            var created = new ExecExplainUserEvidenceEntry[ExecExplainFullDefaults.UserEvidenceEntryCap];
+            entries = Interlocked.CompareExchange(ref _userEvidenceEntries, created, null) ?? created;
+        }
+
+        var index = Interlocked.Increment(ref _userEvidenceCount) - 1;
+        if ((uint)index >= (uint)entries.Length)
+        {
+            Interlocked.Increment(ref _droppedUserEvidence);
+            return;
+        }
+
+        entries[index] = new ExecExplainUserEvidenceEntry(key, value);
+    }
+
+    public bool TrySetNestedExecExplain(ExecutionExplain nestedExplain)
+    {
+        ArgumentNullException.ThrowIfNull(nestedExplain);
+
+        var existing = Interlocked.CompareExchange(ref _nestedExecExplain, nestedExplain, null);
+        if (existing is not null)
+        {
+            Interlocked.Increment(ref _droppedNestedExecExplain);
+            return false;
+        }
+
+        return true;
+    }
+
+    public ExecExplainUserEvidenceEntry[] GetUserEvidenceSnapshot(out int dropped)
+    {
+        dropped = DroppedUserEvidence;
+
+        var entries = Volatile.Read(ref _userEvidenceEntries);
+        if (entries is null)
+        {
+            return Array.Empty<ExecExplainUserEvidenceEntry>();
+        }
+
+        var count = Volatile.Read(ref _userEvidenceCount);
+        if (count <= 0)
+        {
+            return Array.Empty<ExecExplainUserEvidenceEntry>();
+        }
+
+        count = Math.Min(count, entries.Length);
+
+        var snapshot = new ExecExplainUserEvidenceEntry[count];
+        Array.Copy(entries, snapshot, count);
+        return snapshot;
     }
 
     public void RecordAttemptCompleted(int attemptOrdinal, int latencyMs, OutcomeKind outcomeKind, string outcomeCode)

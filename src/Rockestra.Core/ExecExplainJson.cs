@@ -23,13 +23,13 @@ public static class ExecExplainJson
         var buffer = new ArrayBufferWriter<byte>(initialCapacity: 4 * 1024);
         using (var writer = new Utf8JsonWriter(buffer, s_writerOptions))
         {
-            Write(writer, explain, redactionPolicy);
+            Write(writer, explain, redactionPolicy, nestedDepth: 0);
         }
 
         return Encoding.UTF8.GetString(buffer.WrittenSpan);
     }
 
-    private static void Write(Utf8JsonWriter writer, ExecutionExplain explain, ExecExplainRedactionPolicy redactionPolicy)
+    private static void Write(Utf8JsonWriter writer, ExecutionExplain explain, ExecExplainRedactionPolicy redactionPolicy, int nestedDepth)
     {
         writer.WriteStartObject();
 
@@ -85,7 +85,7 @@ public static class ExecExplainJson
         var slots = explain.Slots;
         if (slots.Count == 1)
         {
-            WriteSlot(writer, slots[0], explain.Level);
+            WriteSlot(writer, slots[0], explain.Level, redactionPolicy, nestedDepth);
         }
         else if (slots.Count > 1)
         {
@@ -99,7 +99,7 @@ public static class ExecExplainJson
 
             for (var i = 0; i < ordered.Length; i++)
             {
-                WriteSlot(writer, ordered[i], explain.Level);
+                WriteSlot(writer, ordered[i], explain.Level, redactionPolicy, nestedDepth);
             }
         }
         writer.WriteEndArray();
@@ -200,7 +200,7 @@ public static class ExecExplainJson
         }
     }
 
-    private static void WriteSlot(Utf8JsonWriter writer, ExecExplainSlot slot, ExplainLevel level)
+    private static void WriteSlot(Utf8JsonWriter writer, ExecExplainSlot slot, ExplainLevel level, ExecExplainRedactionPolicy redactionPolicy, int nestedDepth)
     {
         writer.WriteStartObject();
         writer.WriteString("slot_id", slot.SlotId);
@@ -218,7 +218,7 @@ public static class ExecExplainJson
                     continue;
                 }
 
-                WriteCall(writer, in nodes[i], level);
+                WriteCall(writer, in nodes[i], level, redactionPolicy, nestedDepth);
             }
             writer.WriteEndArray();
         }
@@ -232,7 +232,7 @@ public static class ExecExplainJson
                     continue;
                 }
 
-                WriteStep(writer, in nodes[i], level);
+                WriteStep(writer, in nodes[i], level, redactionPolicy, nestedDepth);
             }
             writer.WriteEndArray();
         }
@@ -240,7 +240,7 @@ public static class ExecExplainJson
         writer.WriteEndObject();
     }
 
-    private static void WriteCall(Utf8JsonWriter writer, in ExecExplainNode node, ExplainLevel level)
+    private static void WriteCall(Utf8JsonWriter writer, in ExecExplainNode node, ExplainLevel level, ExecExplainRedactionPolicy redactionPolicy, int nestedDepth)
     {
         writer.WriteStartObject();
         writer.WriteString("call_id", node.Id);
@@ -263,10 +263,16 @@ public static class ExecExplainJson
         WriteWinner(writer, in node);
         WriteAttempts(writer, in node);
 
+        if (level >= ExplainLevel.Full)
+        {
+            WriteUserEvidence(writer, in node, redactionPolicy);
+            WriteNestedExecExplain(writer, in node, redactionPolicy, nestedDepth);
+        }
+
         writer.WriteEndObject();
     }
 
-    private static void WriteStep(Utf8JsonWriter writer, in ExecExplainNode node, ExplainLevel level)
+    private static void WriteStep(Utf8JsonWriter writer, in ExecExplainNode node, ExplainLevel level, ExecExplainRedactionPolicy redactionPolicy, int nestedDepth)
     {
         writer.WriteStartObject();
         writer.WriteString("step_id", node.Id);
@@ -288,6 +294,12 @@ public static class ExecExplainJson
 
         WriteWinner(writer, in node);
         WriteAttempts(writer, in node);
+
+        if (level >= ExplainLevel.Full)
+        {
+            WriteUserEvidence(writer, in node, redactionPolicy);
+            WriteNestedExecExplain(writer, in node, redactionPolicy, nestedDepth);
+        }
 
         writer.WriteEndObject();
     }
@@ -440,12 +452,232 @@ public static class ExecExplainJson
         writer.WriteEndArray();
     }
 
+    private static void WriteUserEvidence(Utf8JsonWriter writer, in ExecExplainNode node, ExecExplainRedactionPolicy redactionPolicy)
+    {
+        var entries = node.GetUserEvidenceSnapshot(out var dropped);
+        if (entries.Length == 0 && dropped == 0)
+        {
+            return;
+        }
+
+        writer.WriteStartObject("user_evidence");
+        writer.WriteNumber("entry_cap", ExecExplainFullDefaults.UserEvidenceEntryCap);
+        writer.WriteNumber("dropped", dropped);
+
+        var truncated = dropped != 0;
+        writer.WriteBoolean("truncated", truncated);
+
+        writer.WriteStartArray("entries");
+
+        if (entries.Length > 1)
+        {
+            Array.Sort(entries, static (a, b) => StringComparer.Ordinal.Compare(a.Key, b.Key));
+        }
+
+        for (var i = 0; i < entries.Length; i++)
+        {
+            var key = entries[i].Key;
+            if (string.IsNullOrEmpty(key))
+            {
+                continue;
+            }
+
+            writer.WriteStartObject();
+            writer.WriteString("key", key);
+            writer.WritePropertyName("value");
+            WriteUserEvidenceValue(writer, entries[i].Value, redactionPolicy);
+            writer.WriteEndObject();
+        }
+
+        writer.WriteEndArray();
+        writer.WriteEndObject();
+    }
+
+    private static void WriteUserEvidenceValue(Utf8JsonWriter writer, in ExecExplainUserEvidenceValue value, ExecExplainRedactionPolicy redactionPolicy)
+    {
+        switch (value.Kind)
+        {
+            case ExecExplainUserEvidenceValueKind.Null:
+                writer.WriteNullValue();
+                return;
+            case ExecExplainUserEvidenceValueKind.String:
+                writer.WriteStringValue(Redact(value.String, redactionPolicy));
+                return;
+            case ExecExplainUserEvidenceValueKind.Int64:
+                writer.WriteNumberValue(value.Int64);
+                return;
+            case ExecExplainUserEvidenceValueKind.Double:
+                writer.WriteNumberValue(value.Double);
+                return;
+            case ExecExplainUserEvidenceValueKind.Boolean:
+                writer.WriteBooleanValue(value.Boolean);
+                return;
+            default:
+                writer.WriteStringValue(Redact(value.String, redactionPolicy));
+                return;
+        }
+    }
+
+    private static void WriteNestedExecExplain(Utf8JsonWriter writer, in ExecExplainNode node, ExecExplainRedactionPolicy redactionPolicy, int nestedDepth)
+    {
+        var nested = node.NestedExecExplain;
+        var dropped = node.DroppedNestedExecExplain;
+        if (nested is null && dropped == 0)
+        {
+            return;
+        }
+
+        var depthCap = ExecExplainFullDefaults.NestedExecExplainDepthCap;
+        var bytesCap = ExecExplainFullDefaults.NestedExecExplainBytesCap;
+
+        var included = false;
+        var truncated = false;
+        var reason = (string?)null;
+        var bytes = 0;
+
+        byte[]? nestedJson = null;
+
+        if (nested is null)
+        {
+            included = false;
+            truncated = dropped != 0;
+            reason = dropped != 0 ? "already_set" : null;
+        }
+        else if (nestedDepth + 1 > depthCap)
+        {
+            included = false;
+            truncated = true;
+            reason = "depth_cap";
+            dropped++;
+        }
+        else if (!TryExportCappedJson(nested, redactionPolicy, nestedDepth: nestedDepth + 1, bytesCap, out nestedJson, out bytes))
+        {
+            included = false;
+            truncated = true;
+            reason = "bytes_cap";
+            dropped++;
+        }
+        else
+        {
+            included = true;
+            truncated = dropped != 0;
+        }
+
+        writer.WriteStartObject("nested_exec_explain");
+        writer.WriteBoolean("included", included);
+        writer.WriteNumber("depth_cap", depthCap);
+        writer.WriteNumber("bytes_cap", bytesCap);
+        writer.WriteNumber("dropped", dropped);
+        writer.WriteBoolean("truncated", truncated);
+
+        if (!included && !string.IsNullOrEmpty(reason))
+        {
+            writer.WriteString("reason", reason);
+        }
+
+        if (included && nestedJson is not null)
+        {
+            writer.WriteNumber("bytes", bytes);
+            writer.WritePropertyName("explain");
+            writer.WriteRawValue(nestedJson, skipInputValidation: true);
+        }
+
+        writer.WriteEndObject();
+    }
+
+    private static bool TryExportCappedJson(
+        ExecutionExplain explain,
+        ExecExplainRedactionPolicy redactionPolicy,
+        int nestedDepth,
+        int bytesCap,
+        out byte[] json,
+        out int bytesWritten)
+    {
+        if (bytesCap <= 0)
+        {
+            json = Array.Empty<byte>();
+            bytesWritten = 0;
+            return false;
+        }
+
+        try
+        {
+            var buffer = new CappedBufferWriter(bytesCap);
+            using var writer = new Utf8JsonWriter(buffer, s_writerOptions);
+            Write(writer, explain, redactionPolicy, nestedDepth);
+            writer.Flush();
+
+            json = buffer.WrittenSpan.ToArray();
+            bytesWritten = json.Length;
+            return true;
+        }
+        catch (ExecExplainBytesCapExceededException)
+        {
+            json = Array.Empty<byte>();
+            bytesWritten = 0;
+            return false;
+        }
+    }
+
+    private sealed class ExecExplainBytesCapExceededException : Exception
+    {
+    }
+
+    private sealed class CappedBufferWriter : IBufferWriter<byte>
+    {
+        private readonly byte[] _buffer;
+        private readonly int _cap;
+        private int _written;
+
+        public CappedBufferWriter(int cap)
+        {
+            if (cap <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(cap), cap, "Bytes cap must be > 0.");
+            }
+
+            _cap = cap;
+            _buffer = new byte[cap];
+        }
+
+        public ReadOnlySpan<byte> WrittenSpan => _buffer.AsSpan(0, _written);
+
+        public void Advance(int count)
+        {
+            if ((uint)count > (uint)(_cap - _written))
+            {
+                throw new ExecExplainBytesCapExceededException();
+            }
+
+            _written += count;
+        }
+
+        public Memory<byte> GetMemory(int sizeHint = 0)
+        {
+            var remaining = _cap - _written;
+            if (remaining <= 0)
+            {
+                throw new ExecExplainBytesCapExceededException();
+            }
+
+            if (sizeHint < 0 || sizeHint > remaining)
+            {
+                throw new ExecExplainBytesCapExceededException();
+            }
+
+            return _buffer.AsMemory(_written, remaining);
+        }
+
+        public Span<byte> GetSpan(int sizeHint = 0) => GetMemory(sizeHint).Span;
+    }
+
     private static string ToLowerString(ExplainLevel level)
         => level switch
         {
             ExplainLevel.None => "none",
             ExplainLevel.Basic => "basic",
             ExplainLevel.Standard => "standard",
+            ExplainLevel.Full => "full",
             _ => level.ToString().ToLowerInvariant(),
         };
 

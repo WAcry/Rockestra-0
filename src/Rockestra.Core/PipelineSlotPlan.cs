@@ -1787,6 +1787,8 @@ public static class PipelineSlotPlan
             var entry = modules.Get<TArgs, TIn, TOut>(moduleTypeId);
 
             var ctx = new ModuleContext<TArgs, TIn>(
+                slotId,
+                ExecExplainNodeKind.Step,
                 callId: stepId,
                 moduleTypeId,
                 args,
@@ -1935,6 +1937,8 @@ public static class PipelineSlotPlan
             var entry = modules.Get<TArgs, TIn, TOut>(moduleTypeId);
 
             var ctx = new ModuleContext<TArgs, TIn>(
+                slotId,
+                ExecExplainNodeKind.Step,
                 callId: stepId,
                 moduleTypeId,
                 args,
