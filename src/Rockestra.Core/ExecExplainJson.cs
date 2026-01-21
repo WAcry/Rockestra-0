@@ -43,9 +43,14 @@ public static class ExecExplainJson
 
         writer.WriteString("level", ToLowerString(explain.Level));
 
-        if (explain.Truncated)
+        var truncated = explain.Truncated;
+        writer.WriteBoolean("truncated", truncated);
+
+        if (truncated)
         {
-            writer.WriteBoolean("truncated", true);
+            writer.WriteStartObject("truncation");
+            writer.WriteString("reason", ToLowerString(explain.GetPrimaryTruncationCause()));
+            writer.WriteEndObject();
         }
 
         writer.WriteStartArray("slots");
@@ -244,5 +249,14 @@ public static class ExecExplainJson
             AttemptKind.Retry => "retry",
             AttemptKind.Hedge => "hedge",
             _ => kind.ToString().ToLowerInvariant(),
+        };
+
+    private static string ToLowerString(ExecExplainTruncationCause cause)
+        => cause switch
+        {
+            ExecExplainTruncationCause.MaxSlots => "max_slots",
+            ExecExplainTruncationCause.MaxNodesPerSlot => "max_nodes_per_slot",
+            ExecExplainTruncationCause.MaxAttemptEventsTotal => "max_attempt_events_total",
+            _ => cause.ToString().ToLowerInvariant(),
         };
 }

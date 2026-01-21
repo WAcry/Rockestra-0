@@ -10,6 +10,7 @@
     "span_id": "0000000000000000"
   },
   "level": "standard",
+  "truncated": false,
   "slots": [
     {
       "slot_id": "cg",

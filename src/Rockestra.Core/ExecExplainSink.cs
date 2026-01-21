@@ -42,7 +42,7 @@ internal sealed class ExecExplainSink : IRockestraSink
 
         if (Interlocked.Increment(ref _attemptEventCount) > _maxAttemptEventsTotal)
         {
-            _explain.Truncated = true;
+            _explain.MarkTruncated(ExecExplainTruncationCause.MaxAttemptEventsTotal);
             return;
         }
 
@@ -123,7 +123,7 @@ internal sealed class ExecExplainSink : IRockestraSink
         var maxNodes = Math.Min(calls.Length, _maxNodesPerSlot);
         if (maxNodes < calls.Length)
         {
-            _explain.Truncated = true;
+            _explain.MarkTruncated(ExecExplainTruncationCause.MaxNodesPerSlot);
         }
 
         var nodes = maxNodes == 0 ? Array.Empty<ExecExplainNode>() : new ExecExplainNode[maxNodes];
@@ -168,7 +168,7 @@ internal sealed class ExecExplainSink : IRockestraSink
         var maxNodes = Math.Min(steps.Length, _maxNodesPerSlot);
         if (maxNodes < steps.Length)
         {
-            _explain.Truncated = true;
+            _explain.MarkTruncated(ExecExplainTruncationCause.MaxNodesPerSlot);
         }
 
         var nodes = maxNodes == 0 ? Array.Empty<ExecExplainNode>() : new ExecExplainNode[maxNodes];
@@ -213,7 +213,7 @@ internal sealed class ExecExplainSink : IRockestraSink
 
         if (nodes.Length != results.Length)
         {
-            _explain.Truncated = true;
+            _explain.MarkTruncated(ExecExplainTruncationCause.MaxNodesPerSlot);
         }
 
         for (var i = 0; i < max; i++)
@@ -302,7 +302,7 @@ internal sealed class ExecExplainSink : IRockestraSink
             return true;
         }
 
-        _explain.Truncated = true;
+        _explain.MarkTruncated(ExecExplainTruncationCause.MaxSlots);
         return false;
     }
 

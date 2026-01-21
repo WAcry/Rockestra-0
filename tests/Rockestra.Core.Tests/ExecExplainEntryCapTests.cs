@@ -39,6 +39,9 @@ public sealed class ExecExplainEntryCapTests
         Assert.True(root.TryGetProperty("truncated", out var truncated));
         Assert.True(truncated.GetBoolean());
 
+        var truncation = root.GetProperty("truncation");
+        Assert.Equal("max_nodes_per_slot", truncation.GetProperty("reason").GetString());
+
         var slots = root.GetProperty("slots");
         Assert.Equal(2, slots.GetArrayLength());
 
@@ -82,6 +85,9 @@ public sealed class ExecExplainEntryCapTests
         Assert.True(root.TryGetProperty("truncated", out var truncated));
         Assert.True(truncated.GetBoolean());
 
+        var truncation = root.GetProperty("truncation");
+        Assert.Equal("max_slots", truncation.GetProperty("reason").GetString());
+
         var slots = root.GetProperty("slots");
         Assert.Equal(1, slots.GetArrayLength());
 
@@ -91,6 +97,31 @@ public sealed class ExecExplainEntryCapTests
 
         var calls = parallel.GetProperty("calls");
         Assert.Equal(3, calls.GetArrayLength());
+    }
+
+    [Fact]
+    public async Task Entry_caps_truncate_slots_and_nodes_reason_prefers_max_slots()
+    {
+        var caps = new ExecExplainEntryCaps(maxSlots: 1, maxNodesPerSlot: 2);
+
+        var (outcome, json) = await ExecuteAndExplainJsonAsync(caps);
+
+        Assert.Equal(OutcomeKind.Ok, outcome.Kind);
+        Assert.Equal(12, outcome.Value);
+
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+
+        Assert.True(root.GetProperty("truncated").GetBoolean());
+
+        var truncation = root.GetProperty("truncation");
+        Assert.Equal("max_slots", truncation.GetProperty("reason").GetString());
+
+        var slots = root.GetProperty("slots");
+        Assert.Equal(1, slots.GetArrayLength());
+
+        var calls = slots[0].GetProperty("calls");
+        Assert.Equal(2, calls.GetArrayLength());
     }
 
     private static async Task<(Outcome<int> Outcome, string Json)> ExecuteAndExplainJsonAsync(ExecExplainEntryCaps caps)
@@ -199,4 +230,3 @@ public sealed class ExecExplainEntryCapTests
         return (outcome, json);
     }
 }
-

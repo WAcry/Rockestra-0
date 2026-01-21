@@ -6,6 +6,7 @@ public sealed class ExecutionExplain
 {
     private readonly List<ExecExplainSlot> _slots = new(capacity: 4);
     private readonly ConcurrentDictionary<string, ExecExplainSlot> _slotById = new(StringComparer.Ordinal);
+    private int _truncationCauses;
 
     internal ExecutionExplain(ExplainLevel level, int maxAttemptsPerNode)
     {
@@ -37,6 +38,41 @@ public sealed class ExecutionExplain
 
     internal IReadOnlyList<ExecExplainSlot> Slots => _slots;
 
+    internal ExecExplainTruncationCause TruncationCauses
+        => (ExecExplainTruncationCause)Volatile.Read(ref _truncationCauses);
+
+    internal void MarkTruncated(ExecExplainTruncationCause cause)
+    {
+        Truncated = true;
+
+        if (cause != ExecExplainTruncationCause.None)
+        {
+            Interlocked.Or(ref _truncationCauses, (int)cause);
+        }
+    }
+
+    internal ExecExplainTruncationCause GetPrimaryTruncationCause()
+    {
+        var causes = TruncationCauses;
+
+        if ((causes & ExecExplainTruncationCause.MaxSlots) != 0)
+        {
+            return ExecExplainTruncationCause.MaxSlots;
+        }
+
+        if ((causes & ExecExplainTruncationCause.MaxNodesPerSlot) != 0)
+        {
+            return ExecExplainTruncationCause.MaxNodesPerSlot;
+        }
+
+        if ((causes & ExecExplainTruncationCause.MaxAttemptEventsTotal) != 0)
+        {
+            return ExecExplainTruncationCause.MaxAttemptEventsTotal;
+        }
+
+        return ExecExplainTruncationCause.None;
+    }
+
     internal bool TryGetSlot(string slotId, out ExecExplainSlot slot)
     {
         ArgumentException.ThrowIfNullOrEmpty(slotId);
@@ -66,6 +102,15 @@ internal static class ExecExplainTraceIds
 {
     public const string DefaultTraceId = "00000000000000000000000000000000";
     public const string DefaultSpanId = "0000000000000000";
+}
+
+[Flags]
+internal enum ExecExplainTruncationCause : byte
+{
+    None = 0,
+    MaxSlots = 1 << 0,
+    MaxNodesPerSlot = 1 << 1,
+    MaxAttemptEventsTotal = 1 << 2,
 }
 
 internal enum ExecExplainNodeKind : byte
