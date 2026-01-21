@@ -80,6 +80,52 @@ public sealed class FlowContext
 
     internal ExecExplainSink? ExecExplainSink => _execExplainSink;
 
+    public bool TryEnableExecExplainDeterministicSampling(ExplainLevel requestedLevel, int sampleRate, string hashAttr, string salt)
+    {
+        if (requestedLevel == ExplainLevel.None)
+        {
+            return false;
+        }
+
+        if ((uint)sampleRate > 100)
+        {
+            throw new ArgumentOutOfRangeException(nameof(sampleRate), sampleRate, "SampleRate must be in [0, 100].");
+        }
+
+        ArgumentException.ThrowIfNullOrEmpty(hashAttr);
+        ArgumentException.ThrowIfNullOrEmpty(salt);
+
+        if (sampleRate == 0)
+        {
+            return false;
+        }
+
+        var attrs = FlowAttributesProvider.Get(this);
+        if (!attrs.TryGet(hashAttr, out var subject) || string.IsNullOrEmpty(subject))
+        {
+            return false;
+        }
+
+        var sampled = sampleRate == 100 || RolloutHash.ComputeBucket100(salt, subject) < sampleRate;
+        if (!sampled)
+        {
+            return false;
+        }
+
+        var effectiveLevel = requestedLevel;
+        if (effectiveLevel > ExplainLevel.Basic)
+        {
+            var activity = System.Diagnostics.Activity.Current;
+            if (activity is not null && (!activity.Recorded || !activity.IsAllDataRequested))
+            {
+                effectiveLevel = ExplainLevel.Basic;
+            }
+        }
+
+        EnableExecExplain(effectiveLevel);
+        return true;
+    }
+
     public void EnableExecExplain(ExplainLevel level)
     {
         if (level == ExplainLevel.None)
