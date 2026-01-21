@@ -186,8 +186,16 @@ public static class PipelineSlotPlan
             var prevOutcome = prevTask.Result;
             if (!prevOutcome.IsOk)
             {
+                flow.ExecExplainSink?.RecordPipelineStepResult(
+                    slotId,
+                    stepId,
+                    latencyMs: 0,
+                    new OutcomeInfo(OutcomeKind.Skipped, OutcomeCodes.Skipped));
                 return new ValueTask<Outcome<TNext>>(OutcomeMapper.Propagate<TCurrent, TNext>(prevOutcome));
             }
+
+            var execExplain = flow.ExecExplainSink;
+            var startTimestamp = execExplain is null ? 0 : flow.TimeProvider.GetTimestamp();
 
             return ExecuteStepAsync<TArgs, TCurrent, TNext>(
                 flowId,
@@ -201,7 +209,8 @@ public static class PipelineSlotPlan
                 prevOutcome.Value,
                 flow,
                 modules,
-                exec);
+                exec)
+                .RecordPipelineStepResultOnCompletion(execExplain, flow.TimeProvider, startTimestamp, slotId, stepId);
         }
 
         return AwaitPrevAndExecuteAsync(prevTask, flowId, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, flow, modules, exec);
@@ -222,8 +231,16 @@ public static class PipelineSlotPlan
             var prevOutcome = await prevTask.ConfigureAwait(false);
             if (!prevOutcome.IsOk)
             {
+                flow.ExecExplainSink?.RecordPipelineStepResult(
+                    slotId,
+                    stepId,
+                    latencyMs: 0,
+                    new OutcomeInfo(OutcomeKind.Skipped, OutcomeCodes.Skipped));
                 return OutcomeMapper.Propagate<TCurrent, TNext>(prevOutcome);
             }
+
+            var execExplain = flow.ExecExplainSink;
+            var startTimestamp = execExplain is null ? 0 : flow.TimeProvider.GetTimestamp();
 
             return await ExecuteStepAsync<TArgs, TCurrent, TNext>(
                     flowId,
@@ -238,6 +255,7 @@ public static class PipelineSlotPlan
                     flow,
                     modules,
                     exec)
+                .RecordPipelineStepResultOnCompletion(execExplain, flow.TimeProvider, startTimestamp, slotId, stepId)
                 .ConfigureAwait(false);
         }
     }
@@ -265,8 +283,16 @@ public static class PipelineSlotPlan
             var prevOutcome = prevTask.Result;
             if (!prevOutcome.IsOk || !enabled)
             {
+                flow.ExecExplainSink?.RecordPipelineStepResult(
+                    slotId,
+                    stepId,
+                    latencyMs: 0,
+                    new OutcomeInfo(OutcomeKind.Skipped, enabled ? OutcomeCodes.Skipped : OutcomeCodes.Disabled));
                 return new ValueTask<Outcome<TCurrent>>(prevOutcome);
             }
+
+            var execExplain = flow.ExecExplainSink;
+            var startTimestamp = execExplain is null ? 0 : flow.TimeProvider.GetTimestamp();
 
             return ExecuteStepAsync<TArgs, TCurrent, TCurrent>(
                 flowId,
@@ -280,7 +306,8 @@ public static class PipelineSlotPlan
                 prevOutcome.Value,
                 flow,
                 modules,
-                exec);
+                exec)
+                .RecordPipelineStepResultOnCompletion(execExplain, flow.TimeProvider, startTimestamp, slotId, stepId);
         }
 
         return AwaitPrevAndExecuteAsync(prevTask, enabled, flowId, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, flow, modules, exec);
@@ -302,8 +329,16 @@ public static class PipelineSlotPlan
             var prevOutcome = await prevTask.ConfigureAwait(false);
             if (!prevOutcome.IsOk || !enabled)
             {
+                flow.ExecExplainSink?.RecordPipelineStepResult(
+                    slotId,
+                    stepId,
+                    latencyMs: 0,
+                    new OutcomeInfo(OutcomeKind.Skipped, enabled ? OutcomeCodes.Skipped : OutcomeCodes.Disabled));
                 return prevOutcome;
             }
+
+            var execExplain = flow.ExecExplainSink;
+            var startTimestamp = execExplain is null ? 0 : flow.TimeProvider.GetTimestamp();
 
             return await ExecuteStepAsync<TArgs, TCurrent, TCurrent>(
                     flowId,
@@ -318,6 +353,7 @@ public static class PipelineSlotPlan
                     flow,
                     modules,
                     exec)
+                .RecordPipelineStepResultOnCompletion(execExplain, flow.TimeProvider, startTimestamp, slotId, stepId)
                 .ConfigureAwait(false);
         }
     }

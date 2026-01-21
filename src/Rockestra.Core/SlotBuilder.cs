@@ -70,8 +70,12 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
 
         var calls = plan.Calls;
         var results = new CallOutcome<TOut>[calls.Length];
+        var execExplain = _flow.ExecExplainSink;
+        execExplain?.SnapshotParallelSlot(_flowId, plan);
+
         if (calls.Length == 0)
         {
+            execExplain?.RecordParallelSlotResults(_slotId, results);
             return new ValueTask<CallOutcome<TOut>[]>(results);
         }
 
@@ -474,10 +478,11 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
 
         if (pendingCount == 0)
         {
+            execExplain?.RecordParallelSlotResults(_slotId, results);
             return new ValueTask<CallOutcome<TOut>[]>(results);
         }
 
-        return AwaitPendingAsync(results, pending!, pendingCount);
+        return AwaitPendingAndRecordAsync(results, pending!, pendingCount, execExplain, _slotId);
 
         static async ValueTask AwaitAndSetAsync(
             CallOutcome<TOut>[] results,
@@ -529,16 +534,19 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                 outcome);
         }
 
-        static async ValueTask<CallOutcome<TOut>[]> AwaitPendingAsync(
+        static async ValueTask<CallOutcome<TOut>[]> AwaitPendingAndRecordAsync(
             CallOutcome<TOut>[] results,
             ValueTask[] pending,
-            int pendingCount)
+            int pendingCount,
+            ExecExplainSink? execExplain,
+            string slotId)
         {
             for (var i = 0; i < pendingCount; i++)
             {
                 await pending[i].ConfigureAwait(false);
             }
 
+            execExplain?.RecordParallelSlotResults(slotId, results);
             return results;
         }
 
@@ -1667,6 +1675,8 @@ public readonly struct PipelineSlotInvoker<TStart, TEnd>
                 $"Slot plan type mismatch. flow_id='{_flowId}', slot_id='{_slotId}', expected='pipeline<{typeof(TStart).Name},{typeof(TEnd).Name}>'.");
 
         _guardrails?.EnsureMaxCallsHard(plan.StepCount);
+
+        _flow.ExecExplainSink?.SnapshotPipelineSlot(_flowId, plan);
 
         return plan.ExecuteAsync(_flowId, input, _flow, _modules, _exec);
     }

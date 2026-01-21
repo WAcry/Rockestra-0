@@ -3,6 +3,9 @@ namespace Rockestra.Core;
 public sealed class FlowContext
 {
     private PlanMetadata _planMetadata = PlanMetadata.Empty;
+    private IRockestraSink? _sink;
+    private ExecExplainSink? _execExplainSink;
+    private ExecutionExplain? _execExplain;
 
     public FlowContext(
         IServiceProvider services,
@@ -61,10 +64,62 @@ public sealed class FlowContext
         {
             ValidatePlanMetadata(value);
             _planMetadata = value;
+            _execExplainSink?.SetPlanMetadata(in value);
         }
     }
 
-    public IRockestraSink? Sink { get; init; }
+    public IRockestraSink? Sink
+    {
+        get => _sink;
+        init
+        {
+            _sink = value;
+            _execExplainSink = ExecExplainSink.TryGetFrom(value);
+        }
+    }
+
+    internal ExecExplainSink? ExecExplainSink => _execExplainSink;
+
+    public void EnableExecExplain(ExplainLevel level)
+    {
+        if (level == ExplainLevel.None)
+        {
+            return;
+        }
+
+        if (_execExplain is not null)
+        {
+            if (level > _execExplain.Level)
+            {
+                _execExplain.Level = level;
+            }
+
+            return;
+        }
+
+        var explain = new ExecutionExplain(level, maxAttemptsPerNode: ExecExplainSinkDefaults.MaxAttemptsPerNode);
+        ExecExplainSink.InitializeTraceIds(explain);
+
+        var sink = new ExecExplainSink(explain, TimeProvider);
+        sink.SetPlanMetadata(in _planMetadata);
+
+        _execExplain = explain;
+        _execExplainSink = sink;
+
+        _sink = _sink is null ? sink : new MultiplexSink(_sink, sink);
+    }
+
+    public bool TryGetExecExplain(out ExecutionExplain explain)
+    {
+        if (_execExplain is not null)
+        {
+            explain = _execExplain;
+            return true;
+        }
+
+        explain = null!;
+        return false;
+    }
 
     private static void ValidatePlanMetadata(in PlanMetadata metadata)
     {

@@ -101,4 +101,20 @@ public sealed class FlowContextTests
 
         Assert.Same(sink, module.Sink);
     }
+
+    [Fact]
+    public void TryGetExecExplain_returns_false_by_default()
+    {
+        var services = new EmptyServiceProvider();
+        var timeProvider = new TestTimeProvider(new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        var deadline = timeProvider.GetUtcNow().AddMilliseconds(200);
+
+        var ctx = new FlowContext(
+            services,
+            cancellationToken: CancellationToken.None,
+            deadline,
+            timeProvider);
+
+        Assert.False(ctx.TryGetExecExplain(out _));
+    }
 }

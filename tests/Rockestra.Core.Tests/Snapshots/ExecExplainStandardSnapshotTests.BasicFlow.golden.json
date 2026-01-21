@@ -1,0 +1,107 @@
+{
+  "plan": {
+    "plan_id": "plan_1",
+    "artifact_hash": "sha256:abc",
+    "blueprint_version": "bp_1",
+    "engine_version": "eng_1"
+  },
+  "trace": {
+    "trace_id": "00000000000000000000000000000000",
+    "span_id": "0000000000000000"
+  },
+  "level": "standard",
+  "slots": [
+    {
+      "slot_id": "cg",
+      "kind": "parallel",
+      "max_concurrency": 0,
+      "calls": [
+        {
+          "call_id": "c_retry",
+          "module_type_id": "retry_mod",
+          "enabled": true,
+          "latency_ms": 10,
+          "outcome": {
+            "kind": "ok"
+          },
+          "winner_attempt_ordinal": 2,
+          "attempts": [
+            {
+              "ordinal": 1,
+              "kind": "initial",
+              "latency_ms": 10,
+              "outcome": {
+                "kind": "fail",
+                "code": "nope"
+              }
+            },
+            {
+              "ordinal": 2,
+              "kind": "retry",
+              "latency_ms": 0,
+              "outcome": {
+                "kind": "ok"
+              }
+            }
+          ]
+        },
+        {
+          "call_id": "c_hedge",
+          "module_type_id": "hedge_mod",
+          "enabled": true,
+          "latency_ms": 10,
+          "outcome": {
+            "kind": "ok"
+          },
+          "winner_attempt_ordinal": 2,
+          "attempts": [
+            {
+              "ordinal": 1,
+              "kind": "initial",
+              "latency_ms": 10,
+              "outcome": {
+                "kind": "timeout",
+                "code": "deadline_timeout"
+              }
+            },
+            {
+              "ordinal": 2,
+              "kind": "hedge",
+              "latency_ms": 0,
+              "outcome": {
+                "kind": "ok"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "slot_id": "pipe",
+      "kind": "pipeline",
+      "max_concurrency": 0,
+      "steps": [
+        {
+          "step_id": "s1",
+          "module_type_id": "pipe_add_1",
+          "enabled": true,
+          "latency_ms": 0,
+          "outcome": {
+            "kind": "ok"
+          },
+          "attempts": []
+        },
+        {
+          "step_id": "s2",
+          "module_type_id": "pipe_add_2",
+          "enabled": true,
+          "latency_ms": 0,
+          "outcome": {
+            "kind": "ok"
+          },
+          "attempts": []
+        }
+      ]
+    }
+  ]
+}
