@@ -103,6 +103,7 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             var call = calls[i];
             var callId = call.CallId;
             var moduleTypeId = call.ModuleTypeId;
+            var policy = call.Policy;
 
             Activity? callActivity = null;
             if (emitCallTracing)
@@ -122,6 +123,35 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                 Activity.Current = ambientActivity;
             }
 
+            var emitTelemetry = callActivity is not null || RockestraTelemetry.Metrics.CallOutcome.Enabled || RockestraTelemetry.Metrics.CallDurationMs.Enabled;
+            var telemetryTags = default(RockestraTelemetry.CallStepTelemetryTags);
+            if (emitTelemetry)
+            {
+                if (_modules.TryGetMetadata(moduleTypeId, out var moduleMetadata))
+                {
+                    telemetryTags.ModuleKind = moduleMetadata.Kind;
+                    telemetryTags.Semantics = RockestraTelemetry.MapSemanticsTagValue(moduleMetadata.Semantics);
+                }
+                else
+                {
+                    telemetryTags.ModuleKind = "unknown";
+                    telemetryTags.Semantics = RockestraTelemetry.MapSemanticsTagValue(ModuleSemantics.Unset);
+                }
+
+                telemetryTags.Enabled = call.Enabled;
+                telemetryTags.GateDecision = RockestraTelemetry.TagValues.Disabled;
+                telemetryTags.MemoDecision = RockestraTelemetry.TagValues.Disabled;
+                telemetryTags.BulkheadDecision = plan.MaxConcurrency > 0
+                    ? RockestraTelemetry.TagValues.NotEvaluated
+                    : RockestraTelemetry.TagValues.Disabled;
+                telemetryTags.BulkheadAttempted = false;
+                telemetryTags.EffectiveTimeoutMs = 0;
+                telemetryTags.RetryMaxAttempts = policy.Retry.MaxAttempts;
+                telemetryTags.RetryOn = RockestraTelemetry.MapRetryOnTagValue(policy.Retry.On);
+                telemetryTags.HedgeDelayMs = policy.Hedge.DelayMs;
+                telemetryTags.HedgeMaxHedges = policy.Hedge.MaxHedges;
+            }
+
             if (!call.Enabled)
             {
                 var outcome = Outcome<TOut>.Skipped(OutcomeCodes.Disabled);
@@ -130,16 +160,15 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                     moduleTypeId,
                     latencyMs: 0,
                     outcome);
-                FinalizeCallTelemetry(callActivity, durationMs: 0, in outcome);
+                FinalizeCallTelemetry(callActivity, durationMs: 0, in outcome, in telemetryTags);
                 continue;
             }
-
-            var policy = call.Policy;
 
             if (policy.Gate.IsEnabled)
             {
                 var gateEval = GateEvaluator.Evaluate(policy.Gate, attrs);
                 execExplain?.RecordGateDecision(_slotId, callId, ExecExplainNodeKind.Call, gateEval.Decision, gateEval.Reason);
+                telemetryTags.GateDecision = gateEval.IsInGate ? RockestraTelemetry.TagValues.In : RockestraTelemetry.TagValues.Out;
                 if (!gateEval.IsInGate)
                 {
                     var outcome = Outcome<TOut>.Skipped(OutcomeCodes.GateOut);
@@ -148,7 +177,7 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                         moduleTypeId,
                         latencyMs: 0,
                         outcome);
-                    FinalizeCallTelemetry(callActivity, durationMs: 0, in outcome);
+                    FinalizeCallTelemetry(callActivity, durationMs: 0, in outcome, in telemetryTags);
                     continue;
                 }
             }
@@ -167,7 +196,7 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                         moduleTypeId,
                         latencyMs: 0,
                         outcome);
-                    FinalizeCallTelemetry(callActivity, durationMs: 0, in outcome);
+                    FinalizeCallTelemetry(callActivity, durationMs: 0, in outcome, in telemetryTags);
                     continue;
                 }
             }
@@ -181,11 +210,12 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                     moduleTypeId,
                     latencyMs: 0,
                     outcome);
-                FinalizeCallTelemetry(callActivity, durationMs: 0, in outcome);
+                FinalizeCallTelemetry(callActivity, durationMs: 0, in outcome, in telemetryTags);
                 continue;
             }
 
             var desiredTimeoutMs = (isShadow && shadow.TimeoutMs > 0) ? shadow.TimeoutMs : policy.TimeoutMs;
+            telemetryTags.EffectiveTimeoutMs = desiredTimeoutMs > 0 ? desiredTimeoutMs : 0;
 
             if (execExplain is not null)
             {
@@ -270,6 +300,7 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                     };
 
                     ValueTask<Outcome<TOut>> shadowOutcomeTask;
+                    telemetryTags.BulkheadAttempted = plan.MaxConcurrency > 0;
                     if (callActivity is not null)
                     {
                         Activity.Current = callActivity;
@@ -329,7 +360,7 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                             moduleTypeId,
                             latencyMs: (int)durationMs,
                             shadowOutcome);
-                        FinalizeCallTelemetry(callActivity, durationMs: durationMs, in shadowOutcome);
+                        FinalizeCallTelemetry(callActivity, durationMs: durationMs, in shadowOutcome, in telemetryTags);
                         continue;
                     }
 
@@ -345,7 +376,7 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                             moduleTypeId,
                             latencyMs: 0,
                             outcome);
-                        FinalizeCallTelemetry(callActivity, durationMs: 0, in outcome);
+                        FinalizeCallTelemetry(callActivity, durationMs: 0, in outcome, in telemetryTags);
                         continue;
                     }
 
@@ -363,7 +394,8 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                         _exec,
                         _flow,
                         time,
-                        callActivity);
+                        callActivity,
+                        telemetryTags);
                     continue;
                 }
                 catch
@@ -377,7 +409,7 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                         moduleTypeId,
                         latencyMs: 0,
                         outcome);
-                    FinalizeCallTelemetry(callActivity, durationMs: 0, in outcome);
+                    FinalizeCallTelemetry(callActivity, durationMs: 0, in outcome, in telemetryTags);
                     continue;
                 }
             }
@@ -395,6 +427,7 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                     if (_exec.Memo.TryGetTask<TOut>(memoKey, out var memoTask))
                     {
                         execExplain?.RecordMemoDecision(_slotId, callId, ExecExplainNodeKind.Call, ExecExplainMemoDecision.Hit, ExecExplainMemoReason.SingleflightFollower);
+                        telemetryTags.MemoDecision = RockestraTelemetry.TagValues.Hit;
 
                         var memoStartTimestamp = time.GetTimestamp();
                         var memoOutcomeTask = new ValueTask<Outcome<TOut>>(memoTask);
@@ -407,7 +440,7 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                                 moduleTypeId,
                                 latencyMs: (int)time.GetElapsedTime(memoStartTimestamp).TotalMilliseconds,
                                 memoOutcome);
-                            FinalizeCallTelemetry(callActivity, durationMs: time.GetElapsedTime(memoStartTimestamp).TotalMilliseconds, in memoOutcome);
+                            FinalizeCallTelemetry(callActivity, durationMs: time.GetElapsedTime(memoStartTimestamp).TotalMilliseconds, in memoOutcome, in telemetryTags);
                             continue;
                         }
 
@@ -420,7 +453,8 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                             memoStartTimestamp,
                             memoOutcomeTask,
                             time,
-                            callActivity);
+                            callActivity,
+                            telemetryTags);
                         continue;
                     }
 
@@ -428,6 +462,7 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                     if (!isLeader)
                     {
                         execExplain?.RecordMemoDecision(_slotId, callId, ExecExplainNodeKind.Call, ExecExplainMemoDecision.Hit, ExecExplainMemoReason.SingleflightFollower);
+                        telemetryTags.MemoDecision = RockestraTelemetry.TagValues.Hit;
 
                         var memoStartTimestamp = time.GetTimestamp();
                         var memoOutcomeTask = new ValueTask<Outcome<TOut>>(memoTask);
@@ -440,7 +475,7 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                                 moduleTypeId,
                                 latencyMs: (int)time.GetElapsedTime(memoStartTimestamp).TotalMilliseconds,
                                 memoOutcome);
-                            FinalizeCallTelemetry(callActivity, durationMs: time.GetElapsedTime(memoStartTimestamp).TotalMilliseconds, in memoOutcome);
+                            FinalizeCallTelemetry(callActivity, durationMs: time.GetElapsedTime(memoStartTimestamp).TotalMilliseconds, in memoOutcome, in telemetryTags);
                             continue;
                         }
 
@@ -453,15 +488,18 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                             memoStartTimestamp,
                             memoOutcomeTask,
                             time,
-                            callActivity);
+                            callActivity,
+                            telemetryTags);
                         continue;
                     }
 
                     execExplain?.RecordMemoDecision(_slotId, callId, ExecExplainNodeKind.Call, ExecExplainMemoDecision.Miss, ExecExplainMemoReason.SingleflightLeader);
+                    telemetryTags.MemoDecision = RockestraTelemetry.TagValues.Miss;
                 }
                 else if (_exec.Memo.TryGetCompletedTask<TOut>(memoKey, out var memoTask))
                 {
                     execExplain?.RecordMemoDecision(_slotId, callId, ExecExplainNodeKind.Call, ExecExplainMemoDecision.Hit, ExecExplainMemoReason.CompletedHit);
+                    telemetryTags.MemoDecision = RockestraTelemetry.TagValues.Hit;
 
                     var memoStartTimestamp = time.GetTimestamp();
                     var memoOutcome = memoTask.Result;
@@ -470,12 +508,13 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                         moduleTypeId,
                         latencyMs: (int)time.GetElapsedTime(memoStartTimestamp).TotalMilliseconds,
                         memoOutcome);
-                    FinalizeCallTelemetry(callActivity, durationMs: time.GetElapsedTime(memoStartTimestamp).TotalMilliseconds, in memoOutcome);
+                    FinalizeCallTelemetry(callActivity, durationMs: time.GetElapsedTime(memoStartTimestamp).TotalMilliseconds, in memoOutcome, in telemetryTags);
                     continue;
                 }
                 else
                 {
                     execExplain?.RecordMemoDecision(_slotId, callId, ExecExplainNodeKind.Call, ExecExplainMemoDecision.Miss, ExecExplainMemoReason.CompletedStore);
+                    telemetryTags.MemoDecision = RockestraTelemetry.TagValues.Miss;
                     storeCompletedMemo = true;
                 }
             }
@@ -531,6 +570,7 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             var startTimestamp = time.GetTimestamp();
 
             ValueTask<Outcome<TOut>> outcomeTask;
+            telemetryTags.BulkheadAttempted = plan.MaxConcurrency > 0;
             if (callActivity is not null)
             {
                 Activity.Current = callActivity;
@@ -595,7 +635,7 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                     moduleTypeId,
                     latencyMs: (int)durationMs,
                     outcome);
-                FinalizeCallTelemetry(callActivity, durationMs: durationMs, in outcome);
+                FinalizeCallTelemetry(callActivity, durationMs: durationMs, in outcome, in telemetryTags);
                 continue;
             }
 
@@ -613,7 +653,8 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                 startTimestamp,
                 outcomeTask,
                 time,
-                callActivity);
+                callActivity,
+                telemetryTags);
         }
 
         if (pendingCount == 0)
@@ -632,13 +673,14 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             long startTimestamp,
             ValueTask<Outcome<TOut>> outcomeTask,
             TimeProvider time,
-            Activity? callActivity)
+            Activity? callActivity,
+            RockestraTelemetry.CallStepTelemetryTags telemetryTags)
         {
             var outcome = await outcomeTask.ConfigureAwait(false);
 
             var durationMs = time.GetElapsedTime(startTimestamp).TotalMilliseconds;
             results[index] = new CallOutcome<TOut>(callId, moduleTypeId, latencyMs: (int)durationMs, outcome);
-            FinalizeCallTelemetry(callActivity, durationMs: durationMs, in outcome);
+            FinalizeCallTelemetry(callActivity, durationMs: durationMs, in outcome, in telemetryTags);
         }
 
         static async ValueTask AwaitJoinAndSetShadowAsync(
@@ -654,7 +696,8 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             FlowExecution exec,
             FlowContext flow,
             TimeProvider time,
-            Activity? callActivity)
+            Activity? callActivity,
+            RockestraTelemetry.CallStepTelemetryTags telemetryTags)
         {
             await exec.Shadows.JoinOneAsync(shadowTask, shadowCts, shadowFlowCancellationRegistration, capMs, flow).ConfigureAwait(false);
 
@@ -674,7 +717,7 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                 moduleTypeId,
                 latencyMs: (int)durationMs,
                 outcome);
-            FinalizeCallTelemetry(callActivity, durationMs: durationMs, in outcome);
+            FinalizeCallTelemetry(callActivity, durationMs: durationMs, in outcome, in telemetryTags);
         }
 
         static async ValueTask<CallOutcome<TOut>[]> AwaitPendingAndRecordAsync(
@@ -1828,10 +1871,25 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             return outcome;
         }
 
-        static void FinalizeCallTelemetry(Activity? callActivity, double durationMs, in Outcome<TOut> outcome)
+        static void FinalizeCallTelemetry(
+            Activity? callActivity,
+            double durationMs,
+            in Outcome<TOut> outcome,
+            in RockestraTelemetry.CallStepTelemetryTags telemetryTags)
         {
+            var tags = telemetryTags;
+            if (!string.Equals(tags.BulkheadDecision, RockestraTelemetry.TagValues.Disabled, StringComparison.Ordinal) &&
+                tags.BulkheadAttempted)
+            {
+                tags.BulkheadDecision =
+                    outcome.Kind == OutcomeKind.Rejected && string.Equals(outcome.Code, OutcomeCodes.BulkheadRejected, StringComparison.Ordinal)
+                        ? RockestraTelemetry.TagValues.Rejected
+                        : RockestraTelemetry.TagValues.Accepted;
+            }
+
+            RockestraTelemetry.ApplyCallStepTags(callActivity, in tags);
             RockestraTelemetry.ApplyOutcome(callActivity, outcome.Kind, outcome.Code);
-            RockestraTelemetry.RecordCallMetrics(durationMs, outcome.Kind);
+            RockestraTelemetry.RecordCallMetrics(durationMs, outcome.Kind, in tags);
             callActivity?.Dispose();
         }
     }

@@ -31,6 +31,34 @@ public sealed class TelemetryTests
         return false;
     }
 
+    private static bool HasKey(KeyValuePair<string, object?>[] tags, string key)
+    {
+        for (var i = 0; i < tags.Length; i++)
+        {
+            if (string.Equals(tags[i].Key, key, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static void AssertNoHighCardinalityIdTags(KeyValuePair<string, object?>[] tags)
+    {
+        for (var i = 0; i < tags.Length; i++)
+        {
+            var key = tags[i].Key;
+            Assert.False(
+                string.Equals(key, RockestraTelemetry.AttributeKeys.FlowId, StringComparison.Ordinal) ||
+                string.Equals(key, RockestraTelemetry.AttributeKeys.SlotId, StringComparison.Ordinal) ||
+                string.Equals(key, RockestraTelemetry.AttributeKeys.CallId, StringComparison.Ordinal) ||
+                string.Equals(key, RockestraTelemetry.AttributeKeys.StepId, StringComparison.Ordinal) ||
+                string.Equals(key, RockestraTelemetry.AttributeKeys.ModuleTypeId, StringComparison.Ordinal),
+                $"High-cardinality id tag '{key}' must not be used on metrics.");
+        }
+    }
+
     private sealed record AddArgs(int Delta);
 
     private sealed class AddModule : IModule<AddArgs, int, int>
@@ -295,6 +323,403 @@ public sealed class TelemetryTests
         Assert.Equal(flowActivity.TraceId, innerActivity.TraceId);
         Assert.Equal(callActivity.SpanId, innerActivity.ParentSpanId);
         Assert.NotEqual(flowActivity.SpanId, innerActivity.ParentSpanId);
+    }
+
+    [Fact]
+    public async Task Parallel_calls_emit_low_cardinality_governance_tags_on_spans_and_metrics()
+    {
+        const string moduleKindKey = "rockestra.module_kind";
+        const string semanticsKey = "rockestra.semantics";
+        const string enabledKey = "rockestra.enabled";
+        const string gateDecisionKey = "rockestra.gate_decision";
+        const string memoDecisionKey = "rockestra.memo_decision";
+        const string bulkheadDecisionKey = "rockestra.bulkhead_decision";
+        const string effectiveTimeoutMsKey = "rockestra.effective_timeout_ms";
+        const string retryMaxAttemptsKey = "rockestra.retry_max_attempts";
+        const string retryOnKey = "rockestra.retry_on";
+        const string hedgeDelayMsKey = "rockestra.hedge_delay_ms";
+        const string hedgeMaxHedgesKey = "rockestra.hedge_max_hedges";
+
+        var flowId = $"f_{Guid.NewGuid():N}";
+        var decisionSlotId = $"s_decisions_{Guid.NewGuid():N}";
+        var bulkheadSlotId = $"s_bulkhead_{Guid.NewGuid():N}";
+
+        var callDisabledId = $"c_disabled_{Guid.NewGuid():N}";
+        var callGateOutId = $"c_gateout_{Guid.NewGuid():N}";
+        var callMemoLeaderId = $"c_memo_leader_{Guid.NewGuid():N}";
+        var callMemoFollowerId = $"c_memo_follower_{Guid.NewGuid():N}";
+        var callPolicyId = $"c_policy_{Guid.NewGuid():N}";
+        var callBulkheadAcceptedId = $"c_bh_accept_{Guid.NewGuid():N}";
+        var callBulkheadRejectedId = $"c_bh_reject_{Guid.NewGuid():N}";
+
+        var stoppedActivities = new ConcurrentQueue<Activity>();
+        using var activityListener = new ActivityListener
+        {
+            ShouldListenTo = static source => string.Equals(source.Name, RockestraTelemetry.ActivitySourceName, StringComparison.Ordinal),
+            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            SampleUsingParentId = static (ref ActivityCreationOptions<string> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = activity => stoppedActivities.Enqueue(activity),
+        };
+        ActivitySource.AddActivityListener(activityListener);
+
+        var measurements = new ConcurrentQueue<CapturedMeasurement>();
+        using var meterListener = new MeterListener();
+        meterListener.InstrumentPublished = (instrument, listener) =>
+        {
+            if (string.Equals(instrument.Meter.Name, RockestraTelemetry.MeterName, StringComparison.Ordinal))
+            {
+                listener.EnableMeasurementEvents(instrument);
+            }
+        };
+        meterListener.SetMeasurementEventCallback<long>((instrument, measurement, tags, _) =>
+            measurements.Enqueue(new CapturedMeasurement(instrument.Name, measurement, tags.ToArray())));
+        meterListener.SetMeasurementEventCallback<double>((instrument, measurement, tags, _) =>
+            measurements.Enqueue(new CapturedMeasurement(instrument.Name, measurement, tags.ToArray())));
+        meterListener.Start();
+
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<AddModule, AddArgs, int, int>(
+                moduleTypeId: "add",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: new AddModule())
+            .AddSingleton<WaitModule, WaitArgs, int, int>(
+                moduleTypeId: "wait",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: new WaitModule())
+            .Build();
+
+        var gateOutPolicy = new CallPolicy(
+            timeoutMs: 0,
+            gate: new GatePolicy(new[] { new GateAttr("k", "v") }, GateRollout.Unset),
+            bulkhead: default,
+            memo: default);
+
+        var memoPolicy = new CallPolicy(
+            timeoutMs: 0,
+            gate: default,
+            bulkhead: default,
+            memo: new MemoPolicy(key: "memo", singleflight: true));
+
+        var policy = new CallPolicy(
+            timeoutMs: 1234,
+            gate: default,
+            bulkhead: default,
+            memo: default,
+            retry: new RetryPolicy(maxAttempts: 3, on: RetryOn.Fail),
+            hedge: new HedgePolicy(delayMs: 7, maxHedges: 2));
+
+        var slotPlans = new PlanInstanceBuilder()
+            .Add(
+                flowId,
+                ParallelSlotPlan
+                    .Create<int, int>(decisionSlotId)
+                    .Call(callDisabledId, moduleTypeId: "add", args: new AddArgs(Delta: 0), enabled: false)
+                    .Call(callGateOutId, moduleTypeId: "add", args: new AddArgs(Delta: 0), enabled: true, policy: gateOutPolicy)
+                    .Call(callMemoLeaderId, moduleTypeId: "wait", args: new WaitArgs(DelayMs: 50), enabled: true, policy: memoPolicy)
+                    .Call(callMemoFollowerId, moduleTypeId: "wait", args: new WaitArgs(DelayMs: 50), enabled: true, policy: memoPolicy)
+                    .Call(callPolicyId, moduleTypeId: "add", args: new AddArgs(Delta: 0), enabled: true, policy: policy)
+                    .Build())
+            .Add(
+                flowId,
+                ParallelSlotPlan
+                    .Create<int, int>(bulkheadSlotId, maxConcurrency: 1)
+                    .Call(callBulkheadAcceptedId, moduleTypeId: "wait", args: new WaitArgs(DelayMs: 50), enabled: true)
+                    .Call(callBulkheadRejectedId, moduleTypeId: "wait", args: new WaitArgs(DelayMs: 50), enabled: true)
+                    .Build())
+            .Build();
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<int>(
+                flowId,
+                async ctx =>
+                {
+                    _ = await ctx.Slot(decisionSlotId)
+                        .Parallel<int, int>()
+                        .Invoke(41);
+
+                    _ = await ctx.Slot(bulkheadSlotId)
+                        .Parallel<int, int>()
+                        .Invoke(41);
+
+                    return Outcome<int>.Ok(0);
+                })
+            .Build();
+
+        var host = new FlowHost(registry, catalog);
+
+        var flow = new FlowContext(
+            services: new EmptyServiceProvider(),
+            cancellationToken: CancellationToken.None,
+            deadline: new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero),
+            timeProvider: TimeProvider.System,
+            slotPlans);
+
+        var outcome = await host.ExecuteAsync<int>(flowId, flow);
+        Assert.Equal(OutcomeKind.Ok, outcome.Kind);
+
+        var stopped = stoppedActivities.ToArray();
+        var callActivities = stopped
+            .Where(a => string.Equals(a.OperationName, RockestraTelemetry.ActivityNames.Call, StringComparison.Ordinal))
+            .ToArray();
+
+        Activity FindCall(string callId)
+            => callActivities.Single(a => Equals(a.GetTagItem(RockestraTelemetry.AttributeKeys.CallId), callId));
+
+        var disabledCall = FindCall(callDisabledId);
+        Assert.Equal("test", disabledCall.GetTagItem(moduleKindKey));
+        Assert.Equal("idempotent", disabledCall.GetTagItem(semanticsKey));
+        Assert.Equal(false, disabledCall.GetTagItem(enabledKey));
+
+        var gateOutCall = FindCall(callGateOutId);
+        Assert.Equal("out", gateOutCall.GetTagItem(gateDecisionKey));
+
+        var memoLeaderCall = FindCall(callMemoLeaderId);
+        Assert.Equal("miss", memoLeaderCall.GetTagItem(memoDecisionKey));
+
+        var memoFollowerCall = FindCall(callMemoFollowerId);
+        Assert.Equal("hit", memoFollowerCall.GetTagItem(memoDecisionKey));
+
+        var bulkheadAcceptedCall = FindCall(callBulkheadAcceptedId);
+        Assert.Equal("accepted", bulkheadAcceptedCall.GetTagItem(bulkheadDecisionKey));
+
+        var bulkheadRejectedCall = FindCall(callBulkheadRejectedId);
+        Assert.Equal("rejected", bulkheadRejectedCall.GetTagItem(bulkheadDecisionKey));
+
+        var policyCall = FindCall(callPolicyId);
+        Assert.Equal(1234, policyCall.GetTagItem(effectiveTimeoutMsKey));
+        Assert.Equal(3, policyCall.GetTagItem(retryMaxAttemptsKey));
+        Assert.Equal("fail", policyCall.GetTagItem(retryOnKey));
+        Assert.Equal(7, policyCall.GetTagItem(hedgeDelayMsKey));
+        Assert.Equal(2, policyCall.GetTagItem(hedgeMaxHedgesKey));
+
+        var measured = measurements.ToArray();
+        foreach (var m in measured.Where(m =>
+                     string.Equals(m.InstrumentName, RockestraTelemetry.MetricNames.CallOutcome, StringComparison.Ordinal) ||
+                     string.Equals(m.InstrumentName, RockestraTelemetry.MetricNames.CallDurationMs, StringComparison.Ordinal)))
+        {
+            AssertNoHighCardinalityIdTags(m.Tags);
+            Assert.True(HasKey(m.Tags, moduleKindKey));
+            Assert.True(HasKey(m.Tags, semanticsKey));
+            Assert.True(HasKey(m.Tags, enabledKey));
+            Assert.True(HasKey(m.Tags, gateDecisionKey));
+            Assert.True(HasKey(m.Tags, memoDecisionKey));
+            Assert.True(HasKey(m.Tags, bulkheadDecisionKey));
+            Assert.True(HasKey(m.Tags, effectiveTimeoutMsKey));
+            Assert.True(HasKey(m.Tags, retryMaxAttemptsKey));
+            Assert.True(HasKey(m.Tags, retryOnKey));
+            Assert.True(HasKey(m.Tags, hedgeDelayMsKey));
+            Assert.True(HasKey(m.Tags, hedgeMaxHedgesKey));
+        }
+
+        Assert.Contains(measured, m =>
+            string.Equals(m.InstrumentName, RockestraTelemetry.MetricNames.CallOutcome, StringComparison.Ordinal) &&
+            HasTag(m.Tags, enabledKey, false) &&
+            HasTag(m.Tags, RockestraTelemetry.AttributeKeys.OutcomeKind, "skipped"));
+
+        Assert.Contains(measured, m =>
+            string.Equals(m.InstrumentName, RockestraTelemetry.MetricNames.CallOutcome, StringComparison.Ordinal) &&
+            HasTag(m.Tags, gateDecisionKey, "out") &&
+            HasTag(m.Tags, RockestraTelemetry.AttributeKeys.OutcomeKind, "skipped"));
+
+        Assert.Contains(measured, m =>
+            string.Equals(m.InstrumentName, RockestraTelemetry.MetricNames.CallOutcome, StringComparison.Ordinal) &&
+            HasTag(m.Tags, memoDecisionKey, "hit"));
+
+        Assert.Contains(measured, m =>
+            string.Equals(m.InstrumentName, RockestraTelemetry.MetricNames.CallOutcome, StringComparison.Ordinal) &&
+            HasTag(m.Tags, memoDecisionKey, "miss"));
+
+        Assert.Contains(measured, m =>
+            string.Equals(m.InstrumentName, RockestraTelemetry.MetricNames.CallOutcome, StringComparison.Ordinal) &&
+            HasTag(m.Tags, bulkheadDecisionKey, "rejected") &&
+            HasTag(m.Tags, RockestraTelemetry.AttributeKeys.OutcomeKind, "rejected"));
+
+        Assert.Contains(measured, m =>
+            string.Equals(m.InstrumentName, RockestraTelemetry.MetricNames.CallOutcome, StringComparison.Ordinal) &&
+            HasTag(m.Tags, effectiveTimeoutMsKey, 1234) &&
+            HasTag(m.Tags, retryMaxAttemptsKey, 3) &&
+            HasTag(m.Tags, retryOnKey, "fail") &&
+            HasTag(m.Tags, hedgeDelayMsKey, 7) &&
+            HasTag(m.Tags, hedgeMaxHedgesKey, 2));
+    }
+
+    [Fact]
+    public async Task Pipeline_steps_emit_low_cardinality_governance_tags_on_spans_and_metrics()
+    {
+        const string moduleKindKey = "rockestra.module_kind";
+        const string semanticsKey = "rockestra.semantics";
+        const string enabledKey = "rockestra.enabled";
+        const string gateDecisionKey = "rockestra.gate_decision";
+        const string memoDecisionKey = "rockestra.memo_decision";
+        const string bulkheadDecisionKey = "rockestra.bulkhead_decision";
+        const string effectiveTimeoutMsKey = "rockestra.effective_timeout_ms";
+        const string retryMaxAttemptsKey = "rockestra.retry_max_attempts";
+        const string retryOnKey = "rockestra.retry_on";
+        const string hedgeDelayMsKey = "rockestra.hedge_delay_ms";
+        const string hedgeMaxHedgesKey = "rockestra.hedge_max_hedges";
+
+        var flowId = $"f_{Guid.NewGuid():N}";
+        var slotId = $"s_{Guid.NewGuid():N}";
+        var stepDisabledId = $"st_disabled_{Guid.NewGuid():N}";
+        var stepGateOutId = $"st_gateout_{Guid.NewGuid():N}";
+        var stepMemoMissId = $"st_memomiss_{Guid.NewGuid():N}";
+        var stepMemoHitId = $"st_memohit_{Guid.NewGuid():N}";
+        var stepPolicyId = $"st_policy_{Guid.NewGuid():N}";
+
+        var stoppedActivities = new ConcurrentQueue<Activity>();
+        using var activityListener = new ActivityListener
+        {
+            ShouldListenTo = static source => string.Equals(source.Name, RockestraTelemetry.ActivitySourceName, StringComparison.Ordinal),
+            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            SampleUsingParentId = static (ref ActivityCreationOptions<string> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = activity => stoppedActivities.Enqueue(activity),
+        };
+        ActivitySource.AddActivityListener(activityListener);
+
+        var measurements = new ConcurrentQueue<CapturedMeasurement>();
+        using var meterListener = new MeterListener();
+        meterListener.InstrumentPublished = (instrument, listener) =>
+        {
+            if (string.Equals(instrument.Meter.Name, RockestraTelemetry.MeterName, StringComparison.Ordinal))
+            {
+                listener.EnableMeasurementEvents(instrument);
+            }
+        };
+        meterListener.SetMeasurementEventCallback<long>((instrument, measurement, tags, _) =>
+            measurements.Enqueue(new CapturedMeasurement(instrument.Name, measurement, tags.ToArray())));
+        meterListener.SetMeasurementEventCallback<double>((instrument, measurement, tags, _) =>
+            measurements.Enqueue(new CapturedMeasurement(instrument.Name, measurement, tags.ToArray())));
+        meterListener.Start();
+
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<AddModule, AddArgs, int, int>(
+                moduleTypeId: "add",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: new AddModule())
+            .Build();
+
+        var gateOutPolicy = new CallPolicy(
+            timeoutMs: 0,
+            gate: new GatePolicy(new[] { new GateAttr("k", "v") }, GateRollout.Unset),
+            bulkhead: default,
+            memo: default);
+
+        var memoPolicy = new CallPolicy(
+            timeoutMs: 0,
+            gate: default,
+            bulkhead: default,
+            memo: new MemoPolicy(key: "memo", singleflight: false));
+
+        var policy = new CallPolicy(
+            timeoutMs: 4321,
+            gate: default,
+            bulkhead: default,
+            memo: default,
+            retry: new RetryPolicy(maxAttempts: 3, on: RetryOn.Fail),
+            hedge: new HedgePolicy(delayMs: 7, maxHedges: 2));
+
+        var slotPlans = new PlanInstanceBuilder()
+            .Add(
+                flowId,
+                PipelineSlotPlan
+                    .Create<int>(slotId, maxConcurrency: 1)
+                    .OptionalStep(stepDisabledId, moduleTypeId: "add", args: new AddArgs(Delta: 0), enabled: false)
+                    .Step(stepGateOutId, moduleTypeId: "add", args: new AddArgs(Delta: 0), policy: gateOutPolicy)
+                    .Step(stepMemoMissId, moduleTypeId: "add", args: new AddArgs(Delta: 0), policy: memoPolicy)
+                    .Step(stepMemoHitId, moduleTypeId: "add", args: new AddArgs(Delta: 0), policy: memoPolicy)
+                    .Step(stepPolicyId, moduleTypeId: "add", args: new AddArgs(Delta: 0), policy: policy)
+                    .Build())
+            .Build();
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<int>(
+                flowId,
+                async ctx => await ctx.Slot(slotId)
+                    .Pipeline<int, int>()
+                    .Invoke(41))
+            .Build();
+
+        var host = new FlowHost(registry, catalog);
+
+        var flow = new FlowContext(
+            services: new EmptyServiceProvider(),
+            cancellationToken: CancellationToken.None,
+            deadline: new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero),
+            timeProvider: TimeProvider.System,
+            slotPlans);
+
+        var outcome = await host.ExecuteAsync<int>(flowId, flow);
+        Assert.Equal(OutcomeKind.Ok, outcome.Kind);
+
+        var stopped = stoppedActivities.ToArray();
+        var stepActivities = stopped
+            .Where(a => string.Equals(a.OperationName, RockestraTelemetry.ActivityNames.Step, StringComparison.Ordinal))
+            .ToArray();
+
+        Activity FindStep(string stepId)
+            => stepActivities.Single(a => Equals(a.GetTagItem(RockestraTelemetry.AttributeKeys.StepId), stepId));
+
+        var disabledStep = FindStep(stepDisabledId);
+        Assert.Equal("test", disabledStep.GetTagItem(moduleKindKey));
+        Assert.Equal("idempotent", disabledStep.GetTagItem(semanticsKey));
+        Assert.Equal(false, disabledStep.GetTagItem(enabledKey));
+
+        var gateOutStep = FindStep(stepGateOutId);
+        Assert.Equal(true, gateOutStep.GetTagItem(enabledKey));
+        Assert.Equal("out", gateOutStep.GetTagItem(gateDecisionKey));
+        Assert.Equal("ok", gateOutStep.GetTagItem(RockestraTelemetry.AttributeKeys.OutcomeKind));
+
+        var memoMissStep = FindStep(stepMemoMissId);
+        Assert.Equal("miss", memoMissStep.GetTagItem(memoDecisionKey));
+        Assert.Equal("accepted", memoMissStep.GetTagItem(bulkheadDecisionKey));
+
+        var memoHitStep = FindStep(stepMemoHitId);
+        Assert.Equal("hit", memoHitStep.GetTagItem(memoDecisionKey));
+
+        var policyStep = FindStep(stepPolicyId);
+        Assert.Equal(4321, policyStep.GetTagItem(effectiveTimeoutMsKey));
+        Assert.Equal(3, policyStep.GetTagItem(retryMaxAttemptsKey));
+        Assert.Equal("fail", policyStep.GetTagItem(retryOnKey));
+        Assert.Equal(7, policyStep.GetTagItem(hedgeDelayMsKey));
+        Assert.Equal(2, policyStep.GetTagItem(hedgeMaxHedgesKey));
+        Assert.Equal("accepted", policyStep.GetTagItem(bulkheadDecisionKey));
+
+        var measured = measurements.ToArray();
+        foreach (var m in measured.Where(m =>
+                     string.Equals(m.InstrumentName, RockestraTelemetry.MetricNames.CallOutcome, StringComparison.Ordinal) ||
+                     string.Equals(m.InstrumentName, RockestraTelemetry.MetricNames.CallDurationMs, StringComparison.Ordinal)))
+        {
+            AssertNoHighCardinalityIdTags(m.Tags);
+        }
+
+        Assert.Contains(measured, m =>
+            string.Equals(m.InstrumentName, RockestraTelemetry.MetricNames.CallOutcome, StringComparison.Ordinal) &&
+            HasTag(m.Tags, enabledKey, false) &&
+            HasTag(m.Tags, RockestraTelemetry.AttributeKeys.OutcomeKind, "skipped"));
+
+        Assert.Contains(measured, m =>
+            string.Equals(m.InstrumentName, RockestraTelemetry.MetricNames.CallOutcome, StringComparison.Ordinal) &&
+            HasTag(m.Tags, gateDecisionKey, "out") &&
+            HasTag(m.Tags, RockestraTelemetry.AttributeKeys.OutcomeKind, "ok"));
+
+        Assert.Contains(measured, m =>
+            string.Equals(m.InstrumentName, RockestraTelemetry.MetricNames.CallOutcome, StringComparison.Ordinal) &&
+            HasTag(m.Tags, memoDecisionKey, "hit"));
+
+        Assert.Contains(measured, m =>
+            string.Equals(m.InstrumentName, RockestraTelemetry.MetricNames.CallOutcome, StringComparison.Ordinal) &&
+            HasTag(m.Tags, memoDecisionKey, "miss"));
+
+        Assert.Contains(measured, m =>
+            string.Equals(m.InstrumentName, RockestraTelemetry.MetricNames.CallOutcome, StringComparison.Ordinal) &&
+            HasTag(m.Tags, effectiveTimeoutMsKey, 4321) &&
+            HasTag(m.Tags, retryMaxAttemptsKey, 3) &&
+            HasTag(m.Tags, retryOnKey, "fail") &&
+            HasTag(m.Tags, hedgeDelayMsKey, 7) &&
+            HasTag(m.Tags, hedgeMaxHedgesKey, 2));
     }
 
     [Fact]

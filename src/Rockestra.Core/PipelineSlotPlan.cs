@@ -290,6 +290,10 @@ public static class PipelineSlotPlan
                     stepId,
                     latencyMs: 0,
                     new OutcomeInfo(OutcomeKind.Skipped, enabled ? OutcomeCodes.Skipped : OutcomeCodes.Disabled));
+                if (!enabled)
+                {
+                    EmitDisabledStepTelemetry(flowId, slotId, slotMaxConcurrency, stepId, moduleTypeId, policy, flow, modules, exec);
+                }
                 return new ValueTask<Outcome<TCurrent>>(prevOutcome);
             }
 
@@ -336,6 +340,10 @@ public static class PipelineSlotPlan
                     stepId,
                     latencyMs: 0,
                     new OutcomeInfo(OutcomeKind.Skipped, enabled ? OutcomeCodes.Skipped : OutcomeCodes.Disabled));
+                if (!enabled)
+                {
+                    EmitDisabledStepTelemetry(flowId, slotId, slotMaxConcurrency, stepId, moduleTypeId, policy, flow, modules, exec);
+                }
                 return prevOutcome;
             }
 
@@ -357,6 +365,77 @@ public static class PipelineSlotPlan
                     exec)
                 .RecordPipelineStepResultOnCompletion(execExplain, flow.TimeProvider, startTimestamp, slotId, stepId)
                 .ConfigureAwait(false);
+        }
+
+        static void EmitDisabledStepTelemetry(
+            string flowId,
+            string slotId,
+            int slotMaxConcurrency,
+            string stepId,
+            string moduleTypeId,
+            CallPolicy policy,
+            FlowContext flow,
+            ModuleCatalog modules,
+            FlowExecution exec)
+        {
+            var emitTelemetry = RockestraTelemetry.ActivitySource.HasListeners() ||
+                RockestraTelemetry.Metrics.CallOutcome.Enabled ||
+                RockestraTelemetry.Metrics.CallDurationMs.Enabled;
+            if (!emitTelemetry)
+            {
+                return;
+            }
+
+            var ambientActivity = Activity.Current;
+            Activity? stepActivity = null;
+            if (RockestraTelemetry.ActivitySource.HasListeners())
+            {
+                stepActivity = RockestraTelemetry.ActivitySource.StartActivity(
+                    RockestraTelemetry.ActivityNames.Step,
+                    ActivityKind.Internal,
+                    exec.TraceParentContext);
+                if (stepActivity is not null)
+                {
+                    stepActivity.SetTag(RockestraTelemetry.AttributeKeys.FlowId, flowId);
+                    stepActivity.SetTag(RockestraTelemetry.AttributeKeys.SlotId, slotId);
+                    stepActivity.SetTag(RockestraTelemetry.AttributeKeys.StepId, stepId);
+                    stepActivity.SetTag(RockestraTelemetry.AttributeKeys.ModuleTypeId, moduleTypeId);
+                }
+
+                Activity.Current = ambientActivity;
+            }
+
+            var tags = default(RockestraTelemetry.CallStepTelemetryTags);
+            if (modules.TryGetMetadata(moduleTypeId, out var moduleMetadata))
+            {
+                tags.ModuleKind = moduleMetadata.Kind;
+                tags.Semantics = RockestraTelemetry.MapSemanticsTagValue(moduleMetadata.Semantics);
+            }
+            else
+            {
+                tags.ModuleKind = "unknown";
+                tags.Semantics = RockestraTelemetry.MapSemanticsTagValue(ModuleSemantics.Unset);
+            }
+
+            tags.Enabled = false;
+            tags.GateDecision = RockestraTelemetry.TagValues.Disabled;
+            tags.MemoDecision = RockestraTelemetry.TagValues.Disabled;
+            tags.BulkheadDecision = slotMaxConcurrency > 0
+                ? RockestraTelemetry.TagValues.NotEvaluated
+                : RockestraTelemetry.TagValues.Disabled;
+            tags.BulkheadAttempted = false;
+            tags.EffectiveTimeoutMs = 0;
+            tags.RetryMaxAttempts = policy.Retry.MaxAttempts;
+            tags.RetryOn = RockestraTelemetry.MapRetryOnTagValue(policy.Retry.On);
+            tags.HedgeDelayMs = policy.Hedge.DelayMs;
+            tags.HedgeMaxHedges = policy.Hedge.MaxHedges;
+
+            RockestraTelemetry.ApplyCallStepTags(stepActivity, in tags);
+
+            var outcome = Outcome<TCurrent>.Skipped(OutcomeCodes.Disabled);
+            RockestraTelemetry.ApplyOutcome(stepActivity, outcome.Kind, outcome.Code);
+            RockestraTelemetry.RecordCallMetrics(durationMs: 0, outcome.Kind, in tags);
+            stepActivity?.Dispose();
         }
     }
 
@@ -397,14 +476,41 @@ public static class PipelineSlotPlan
         }
 
         var emitTelemetry = stepActivity is not null || RockestraTelemetry.Metrics.CallOutcome.Enabled || RockestraTelemetry.Metrics.CallDurationMs.Enabled;
+        var telemetryTags = default(RockestraTelemetry.CallStepTelemetryTags);
+        if (emitTelemetry)
+        {
+            if (modules.TryGetMetadata(moduleTypeId, out var moduleMetadata))
+            {
+                telemetryTags.ModuleKind = moduleMetadata.Kind;
+                telemetryTags.Semantics = RockestraTelemetry.MapSemanticsTagValue(moduleMetadata.Semantics);
+            }
+            else
+            {
+                telemetryTags.ModuleKind = "unknown";
+                telemetryTags.Semantics = RockestraTelemetry.MapSemanticsTagValue(ModuleSemantics.Unset);
+            }
+
+            telemetryTags.Enabled = true;
+            telemetryTags.GateDecision = RockestraTelemetry.TagValues.Disabled;
+            telemetryTags.MemoDecision = RockestraTelemetry.TagValues.Disabled;
+            telemetryTags.BulkheadDecision = slotMaxConcurrency > 0
+                ? RockestraTelemetry.TagValues.NotEvaluated
+                : RockestraTelemetry.TagValues.Disabled;
+            telemetryTags.BulkheadAttempted = false;
+            telemetryTags.EffectiveTimeoutMs = 0;
+            telemetryTags.RetryMaxAttempts = policy.Retry.MaxAttempts;
+            telemetryTags.RetryOn = RockestraTelemetry.MapRetryOnTagValue(policy.Retry.On);
+            telemetryTags.HedgeDelayMs = policy.Hedge.DelayMs;
+            telemetryTags.HedgeMaxHedges = policy.Hedge.MaxHedges;
+        }
 
         ValueTask<Outcome<TOut>> ReturnOutcome(Outcome<TOut> outcome)
             => emitTelemetry
-                ? new ValueTask<Outcome<TOut>>(FinalizeStepOutcomeValue(outcome, stepActivity, stepStartTimestamp, flow.TimeProvider))
+                ? new ValueTask<Outcome<TOut>>(FinalizeStepOutcomeValue(outcome, stepActivity, stepStartTimestamp, flow.TimeProvider, in telemetryTags))
                 : new ValueTask<Outcome<TOut>>(outcome);
 
         ValueTask<Outcome<TOut>> ReturnTask(ValueTask<Outcome<TOut>> task)
-            => emitTelemetry ? FinalizeStepOutcomeTask(task, stepActivity, stepStartTimestamp, flow.TimeProvider) : task;
+            => emitTelemetry ? FinalizeStepOutcomeTask(task, stepActivity, stepStartTimestamp, flow.TimeProvider, telemetryTags) : task;
 
         var execExplain = flow.ExecExplainSink;
 
@@ -418,6 +524,7 @@ public static class PipelineSlotPlan
         {
             var gateEval = GateEvaluator.Evaluate(policy.Gate, attrs);
             execExplain?.RecordGateDecision(slotId, stepId, ExecExplainNodeKind.Step, gateEval.Decision, gateEval.Reason);
+            telemetryTags.GateDecision = gateEval.IsInGate ? RockestraTelemetry.TagValues.In : RockestraTelemetry.TagValues.Out;
 
             if (!gateEval.IsInGate)
             {
@@ -469,6 +576,7 @@ public static class PipelineSlotPlan
         }
 
         var desiredTimeoutMs = (isShadow && shadow.TimeoutMs > 0) ? shadow.TimeoutMs : policy.TimeoutMs;
+        telemetryTags.EffectiveTimeoutMs = desiredTimeoutMs > 0 ? desiredTimeoutMs : 0;
 
         if (execExplain is not null)
         {
@@ -584,6 +692,7 @@ public static class PipelineSlotPlan
                 if (exec.Memo.TryGetTask<TOut>(memoKey, out var memoTask))
                 {
                     execExplain?.RecordMemoDecision(slotId, stepId, ExecExplainNodeKind.Step, ExecExplainMemoDecision.Hit, ExecExplainMemoReason.SingleflightFollower);
+                    telemetryTags.MemoDecision = RockestraTelemetry.TagValues.Hit;
                     return ReturnTask(new ValueTask<Outcome<TOut>>(memoTask));
                 }
 
@@ -591,12 +700,15 @@ public static class PipelineSlotPlan
                 if (!isLeader)
                 {
                     execExplain?.RecordMemoDecision(slotId, stepId, ExecExplainNodeKind.Step, ExecExplainMemoDecision.Hit, ExecExplainMemoReason.SingleflightFollower);
+                    telemetryTags.MemoDecision = RockestraTelemetry.TagValues.Hit;
                     return ReturnTask(new ValueTask<Outcome<TOut>>(memoTask));
                 }
 
                 execExplain?.RecordMemoDecision(slotId, stepId, ExecExplainNodeKind.Step, ExecExplainMemoDecision.Miss, ExecExplainMemoReason.SingleflightLeader);
+                telemetryTags.MemoDecision = RockestraTelemetry.TagValues.Miss;
 
                 ValueTask<Outcome<TOut>> memoLeaderTask;
+                telemetryTags.BulkheadAttempted = slotMaxConcurrency > 0;
                 if (stepActivity is not null)
                 {
                     Activity.Current = stepActivity;
@@ -620,12 +732,15 @@ public static class PipelineSlotPlan
             if (exec.Memo.TryGetCompletedTask<TOut>(memoKey, out var completedTask))
             {
                 execExplain?.RecordMemoDecision(slotId, stepId, ExecExplainNodeKind.Step, ExecExplainMemoDecision.Hit, ExecExplainMemoReason.CompletedHit);
+                telemetryTags.MemoDecision = RockestraTelemetry.TagValues.Hit;
                 return ReturnTask(new ValueTask<Outcome<TOut>>(completedTask));
             }
 
             execExplain?.RecordMemoDecision(slotId, stepId, ExecExplainNodeKind.Step, ExecExplainMemoDecision.Miss, ExecExplainMemoReason.CompletedStore);
+            telemetryTags.MemoDecision = RockestraTelemetry.TagValues.Miss;
 
             ValueTask<Outcome<TOut>> outcomeTask;
+            telemetryTags.BulkheadAttempted = slotMaxConcurrency > 0;
             if (stepActivity is not null)
             {
                 Activity.Current = stepActivity;
@@ -653,6 +768,7 @@ public static class PipelineSlotPlan
         }
 
         ValueTask<Outcome<TOut>> noMemoTask;
+        telemetryTags.BulkheadAttempted = slotMaxConcurrency > 0;
         if (stepActivity is not null)
         {
             Activity.Current = stepActivity;
@@ -676,20 +792,22 @@ public static class PipelineSlotPlan
             ValueTask<Outcome<TOut>> task,
             Activity? stepActivity,
             long stepStartTimestamp,
-            TimeProvider timeProvider)
+            TimeProvider timeProvider,
+            RockestraTelemetry.CallStepTelemetryTags telemetryTags)
         {
             if (task.IsCompletedSuccessfully)
             {
-                return new ValueTask<Outcome<TOut>>(FinalizeStepOutcomeValue(task.Result, stepActivity, stepStartTimestamp, timeProvider));
+                return new ValueTask<Outcome<TOut>>(FinalizeStepOutcomeValue(task.Result, stepActivity, stepStartTimestamp, timeProvider, in telemetryTags));
             }
 
-            return AwaitFinalizeAsync(task, stepActivity, stepStartTimestamp, timeProvider);
+            return AwaitFinalizeAsync(task, stepActivity, stepStartTimestamp, timeProvider, telemetryTags);
 
             static async ValueTask<Outcome<TOut>> AwaitFinalizeAsync(
                 ValueTask<Outcome<TOut>> task,
                 Activity? stepActivity,
                 long stepStartTimestamp,
-                TimeProvider timeProvider)
+                TimeProvider timeProvider,
+                RockestraTelemetry.CallStepTelemetryTags telemetryTags)
             {
                 Outcome<TOut> outcome;
                 try
@@ -702,7 +820,7 @@ public static class PipelineSlotPlan
                     outcome = Outcome<TOut>.Fail(ErrorCodes.UnhandledException);
                 }
 
-                return FinalizeStepOutcomeValue(outcome, stepActivity, stepStartTimestamp, timeProvider);
+                return FinalizeStepOutcomeValue(outcome, stepActivity, stepStartTimestamp, timeProvider, in telemetryTags);
             }
         }
 
@@ -710,11 +828,23 @@ public static class PipelineSlotPlan
             Outcome<TOut> outcome,
             Activity? stepActivity,
             long stepStartTimestamp,
-            TimeProvider timeProvider)
+            TimeProvider timeProvider,
+            in RockestraTelemetry.CallStepTelemetryTags telemetryTags)
         {
+            var tags = telemetryTags;
+            if (!string.Equals(tags.BulkheadDecision, RockestraTelemetry.TagValues.Disabled, StringComparison.Ordinal) &&
+                tags.BulkheadAttempted)
+            {
+                tags.BulkheadDecision =
+                    outcome.Kind == OutcomeKind.Rejected && string.Equals(outcome.Code, OutcomeCodes.BulkheadRejected, StringComparison.Ordinal)
+                        ? RockestraTelemetry.TagValues.Rejected
+                        : RockestraTelemetry.TagValues.Accepted;
+            }
+
+            RockestraTelemetry.ApplyCallStepTags(stepActivity, in tags);
             RockestraTelemetry.ApplyOutcome(stepActivity, outcome.Kind, outcome.Code);
             var durationMs = stepStartTimestamp == 0 ? 0 : timeProvider.GetElapsedTime(stepStartTimestamp).TotalMilliseconds;
-            RockestraTelemetry.RecordCallMetrics(durationMs, outcome.Kind);
+            RockestraTelemetry.RecordCallMetrics(durationMs, outcome.Kind, in tags);
             stepActivity?.Dispose();
             return outcome;
         }
