@@ -36,6 +36,25 @@ public static class ExecExplainJson
         writer.WriteString("engine_version", explain.PlanMetadata.EngineVersion);
         writer.WriteEndObject();
 
+        writer.WriteStartArray("overlays");
+        var appliedOverlays = explain.PlanMetadata.AppliedOverlays;
+        for (var i = 0; i < appliedOverlays.Count; i++)
+        {
+            writer.WriteStartObject();
+
+            var overlay = appliedOverlays[i];
+            writer.WriteString("layer", overlay.Layer);
+            writer.WriteString("overlay_id", overlay.OverlayId);
+
+            if (!string.IsNullOrEmpty(overlay.OverlayHash))
+            {
+                writer.WriteString("overlay_hash", overlay.OverlayHash);
+            }
+
+            writer.WriteEndObject();
+        }
+        writer.WriteEndArray();
+
         writer.WriteStartObject("trace");
         writer.WriteString("trace_id", explain.TraceId);
         writer.WriteString("span_id", explain.SpanId);

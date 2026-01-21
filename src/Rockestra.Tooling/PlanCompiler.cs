@@ -22,16 +22,22 @@ public readonly record struct PlanDiagnostic(
 
 public sealed class PlanCompilationResult
 {
-    public PlanCompilationResult(PlanInstance? plan, IReadOnlyList<PlanDiagnostic> diagnostics)
+    public PlanCompilationResult(
+        PlanInstance? plan,
+        IReadOnlyList<PlanDiagnostic> diagnostics,
+        IReadOnlyList<OverlayMatchReportEntry>? overlayMatchReport = null)
     {
         ArgumentNullException.ThrowIfNull(diagnostics);
         Plan = plan;
         Diagnostics = diagnostics;
+        OverlayMatchReport = overlayMatchReport;
     }
 
     public PlanInstance? Plan { get; }
 
     public IReadOnlyList<PlanDiagnostic> Diagnostics { get; }
+
+    public IReadOnlyList<OverlayMatchReportEntry>? OverlayMatchReport { get; }
 
     public bool HasErrors => Diagnostics.Any(static x => x.Severity == PlanDiagnosticSeverity.Error);
 }
@@ -166,7 +172,8 @@ public static class PlanCompiler
 
         ValidateRegistryReferences(bundle, registry, diagnostics);
 
-        var overlays = SelectOverlays(bundle.Overlays, selectorInput, diagnostics);
+        var overlaySelection = SelectOverlays(bundle.Overlays, selectorInput, diagnostics);
+        var overlays = overlaySelection.SelectedOverlays;
         var builder = new PlanInstanceBuilder();
 
         foreach (var flowId in baseArtifact.Flows.Keys.OrderBy(static x => x, StringComparer.Ordinal))
@@ -217,7 +224,7 @@ public static class PlanCompiler
 
         if (diagnostics.Any(static x => x.Severity == PlanDiagnosticSeverity.Error))
         {
-            return new PlanCompilationResult(plan: null, diagnostics);
+            return new PlanCompilationResult(plan: null, diagnostics, overlaySelection.MatchReport);
         }
 
         var effectiveBundle = ReferenceEquals(overlays, bundle.Overlays)
@@ -232,70 +239,115 @@ public static class PlanCompiler
             artifactHash,
             resolvedBlueprintVersion,
             engineVersion,
-            artifactId: baseArtifact.ArtifactId);
+            artifactId: baseArtifact.ArtifactId,
+            appliedOverlays: overlaySelection.AppliedOverlays);
 
-        return new PlanCompilationResult(builder.Build(metadata), diagnostics);
+        return new PlanCompilationResult(builder.Build(metadata), diagnostics, overlaySelection.MatchReport);
     }
 
-    private static IReadOnlyList<ArtifactOverlay>? SelectOverlays(
+    private readonly record struct OverlaySelectionResult(
+        IReadOnlyList<ArtifactOverlay>? SelectedOverlays,
+        IReadOnlyList<OverlayMatchReportEntry>? MatchReport,
+        AppliedOverlay[]? AppliedOverlays);
+
+    private static OverlaySelectionResult SelectOverlays(
         IReadOnlyList<ArtifactOverlay>? overlays,
         OverlaySelectorInput? selectorInput,
         List<PlanDiagnostic> diagnostics)
     {
         if (overlays is null || overlays.Count == 0)
         {
-            return overlays;
+            return new OverlaySelectionResult(
+                SelectedOverlays: overlays,
+                MatchReport: null,
+                AppliedOverlays: null);
         }
 
-        var hasSelector = false;
-        for (var i = 0; i < overlays.Count; i++)
-        {
-            if (overlays[i].Selector is not null)
-            {
-                hasSelector = true;
-                break;
-            }
-        }
-
-        if (!hasSelector)
-        {
-            return overlays;
-        }
-
-        var selected = new List<ArtifactOverlay>(overlays.Count);
+        var report = new OverlayMatchReportEntry[overlays.Count];
+        List<ArtifactOverlay>? selected = null;
 
         for (var i = 0; i < overlays.Count; i++)
         {
             var overlay = overlays[i];
 
+            var isSelected = false;
+            var reason = "unknown";
+
             if (overlay.Selector is null)
             {
-                selected.Add(overlay);
-                continue;
+                isSelected = true;
+                reason = "no_selector";
+            }
+            else if (!OverlaySelectorSchema.TryParse(
+                         overlay.Selector.Value,
+                         $"$.overlays[{i}].selector",
+                         CodeUnsupportedOverlaySelector,
+                         AddSelectorDiagnostic,
+                         out var selector))
+            {
+                isSelected = false;
+                reason = "selector_schema_invalid";
+            }
+            else if (selectorInput is null)
+            {
+                isSelected = false;
+                reason = "selector_input_missing";
+            }
+            else
+            {
+                var decision = OverlaySelectorEvaluator.Evaluate(selector, selectorInput);
+                isSelected = decision.Matched;
+                reason = decision.Reason;
             }
 
-            if (!OverlaySelectorSchema.TryParse(
-                    overlay.Selector.Value,
-                    $"$.overlays[{i}].selector",
-                    CodeUnsupportedOverlaySelector,
-                    AddSelectorDiagnostic,
-                    out var selector))
-            {
-                continue;
-            }
+            report[i] = new OverlayMatchReportEntry(
+                overlay.Layer ?? string.Empty,
+                overlay.OverlayId ?? string.Empty,
+                Matched: isSelected,
+                Reason: reason);
 
-            if (selectorInput is null)
+            if (isSelected)
             {
-                continue;
+                if (selected is not null)
+                {
+                    selected.Add(overlay);
+                }
             }
-
-            if (OverlaySelectorEvaluator.IsMatch(selector, selectorInput))
+            else if (selected is null)
             {
-                selected.Add(overlay);
+                selected = new List<ArtifactOverlay>(capacity: overlays.Count - 1);
+
+                for (var j = 0; j < i; j++)
+                {
+                    selected.Add(overlays[j]);
+                }
             }
         }
 
-        return selected.Count == 0 ? null : selected;
+        IReadOnlyList<ArtifactOverlay>? selectedOverlays = selected is null
+            ? overlays
+            : selected.Count == 0 ? null : selected;
+
+        AppliedOverlay[]? appliedOverlays = null;
+
+        if (selectedOverlays is not null)
+        {
+            appliedOverlays = new AppliedOverlay[selectedOverlays.Count];
+
+            for (var i = 0; i < appliedOverlays.Length; i++)
+            {
+                var overlay = selectedOverlays[i];
+                appliedOverlays[i] = new AppliedOverlay(
+                    Layer: overlay.Layer ?? string.Empty,
+                    OverlayId: overlay.OverlayId ?? string.Empty,
+                    OverlayHash: ArtifactBundleJson.ComputeCanonicalSha256Hex(overlay));
+            }
+        }
+
+        return new OverlaySelectionResult(
+            SelectedOverlays: selectedOverlays,
+            MatchReport: report,
+            AppliedOverlays: appliedOverlays);
 
         void AddSelectorDiagnostic(string path, string code, string message)
             => diagnostics.Add(new PlanDiagnostic(

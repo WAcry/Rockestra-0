@@ -5,6 +5,7 @@
     "blueprint_version": "bp_1",
     "engine_version": "eng_1"
   },
+  "overlays": [],
   "trace": {
     "trace_id": "00000000000000000000000000000000",
     "span_id": "0000000000000000"

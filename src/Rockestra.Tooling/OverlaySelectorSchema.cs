@@ -352,7 +352,9 @@ internal static class OverlaySelectorSchema
 
 internal static class OverlaySelectorEvaluator
 {
-    public static bool IsMatch(in OverlaySelectorDefinition selector, OverlaySelectorInput input)
+    internal readonly record struct Decision(bool Matched, string Reason);
+
+    public static Decision Evaluate(in OverlaySelectorDefinition selector, OverlaySelectorInput input)
     {
         ArgumentNullException.ThrowIfNull(input);
 
@@ -360,7 +362,7 @@ internal static class OverlaySelectorEvaluator
         {
             if (string.IsNullOrEmpty(input.Env) || !string.Equals(input.Env, selector.Env, StringComparison.Ordinal))
             {
-                return false;
+                return new Decision(Matched: false, Reason: "env_mismatch");
             }
         }
 
@@ -369,21 +371,24 @@ internal static class OverlaySelectorEvaluator
             var variants = input.Variants;
             if (variants is null)
             {
-                return false;
+                return new Decision(Matched: false, Reason: "variant_mismatch");
             }
 
-            if (!variants.TryGetValue(selector.ExperimentLayer, out var actual) || !string.Equals(actual, selector.Variant, StringComparison.Ordinal))
+            if (!variants.TryGetValue(selector.ExperimentLayer, out var actual) ||
+                !string.Equals(actual, selector.Variant, StringComparison.Ordinal))
             {
-                return false;
+                return new Decision(Matched: false, Reason: "variant_mismatch");
             }
         }
 
         if (selector.QosTier is not null)
         {
             var attrs = input.Attrs;
-            if (attrs is null || !attrs.TryGetValue("qos_tier", out var actual) || !string.Equals(actual, selector.QosTier, StringComparison.Ordinal))
+            if (attrs is null ||
+                !attrs.TryGetValue("qos_tier", out var actual) ||
+                !string.Equals(actual, selector.QosTier, StringComparison.Ordinal))
             {
-                return false;
+                return new Decision(Matched: false, Reason: "qos_tier_mismatch");
             }
         }
 
@@ -392,15 +397,25 @@ internal static class OverlaySelectorEvaluator
             var attrs = input.Attrs;
             if (attrs is null)
             {
-                return false;
+                return new Decision(Matched: false, Reason: "attrs_missing");
             }
+
+            string? mismatchKey = null;
 
             foreach (var (key, expected) in selector.Attrs)
             {
-                if (!attrs.TryGetValue(key, out var actual) || !string.Equals(actual, expected, StringComparison.Ordinal))
+                if (!attrs.TryGetValue(key, out var actual) ||
+                    !string.Equals(actual, expected, StringComparison.Ordinal))
                 {
-                    return false;
+                    mismatchKey = mismatchKey is null || StringComparer.Ordinal.Compare(key, mismatchKey) < 0
+                        ? key
+                        : mismatchKey;
                 }
+            }
+
+            if (mismatchKey is not null)
+            {
+                return new Decision(Matched: false, Reason: string.Concat("attr_mismatch:", mismatchKey));
             }
         }
 
@@ -410,19 +425,19 @@ internal static class OverlaySelectorEvaluator
             var attrs = input.Attrs;
             if (attrs is null)
             {
-                return false;
+                return new Decision(Matched: false, Reason: "rollout_attrs_missing");
             }
 
             if (!attrs.TryGetValue(rollout.HashAttr, out var subject) || string.IsNullOrEmpty(subject))
             {
-                return false;
+                return new Decision(Matched: false, Reason: "rollout_subject_missing");
             }
 
             var percent = rollout.Percent;
 
             if (percent <= 0)
             {
-                return false;
+                return new Decision(Matched: false, Reason: "rollout_percent_0");
             }
 
             if (percent < 100)
@@ -430,11 +445,14 @@ internal static class OverlaySelectorEvaluator
                 var bucket = global::Rockestra.Core.RolloutHash.ComputeBucket100(rollout.Salt, subject);
                 if (bucket >= percent)
                 {
-                    return false;
+                    return new Decision(Matched: false, Reason: "rollout_bucket_miss");
                 }
             }
         }
 
-        return true;
+        return new Decision(Matched: true, Reason: "matched");
     }
+
+    public static bool IsMatch(in OverlaySelectorDefinition selector, OverlaySelectorInput input)
+        => Evaluate(selector, input).Matched;
 }

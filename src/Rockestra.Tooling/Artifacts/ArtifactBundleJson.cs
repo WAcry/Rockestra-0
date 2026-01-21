@@ -27,6 +27,23 @@ public static class ArtifactBundleJson
         return Convert.ToHexString(hash);
     }
 
+    public static string ComputeCanonicalSha256Hex(ArtifactOverlay overlay)
+    {
+        ArgumentNullException.ThrowIfNull(overlay);
+
+        var buffer = new ArrayBufferWriter<byte>(8 * 1024);
+        using var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions
+        {
+            Indented = true,
+        });
+
+        WriteOverlay(writer, overlay);
+        writer.Flush();
+
+        var hash = SHA256.HashData(buffer.WrittenSpan);
+        return Convert.ToHexString(hash);
+    }
+
     public static string SerializeCanonical(ArtifactBundle bundle)
     {
         ArgumentNullException.ThrowIfNull(bundle);
