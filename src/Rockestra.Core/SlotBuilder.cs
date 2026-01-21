@@ -252,22 +252,53 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                         PlanMetadata = _flow.PlanMetadata,
                     };
 
-                    var shadowOutcomeTask = ExecuteWithRetryAsync(
-                        sink,
-                        _flowId,
-                        _slotId,
-                        callId,
-                        moduleTypeId,
-                        call,
-                        input,
-                        shadowFlow,
-                        _modules,
-                        policy,
-                        desiredTimeoutMs,
-                        remainingMs,
-                        shadowSlotBulkheadLimiter,
-                        shadowLimitBulkheadLimiter,
-                        time);
+                    ValueTask<Outcome<TOut>> shadowOutcomeTask;
+                    if (callActivity is not null)
+                    {
+                        Activity.Current = callActivity;
+                        try
+                        {
+                            shadowOutcomeTask = ExecuteWithRetryAsync(
+                                sink,
+                                _flowId,
+                                _slotId,
+                                callId,
+                                moduleTypeId,
+                                call,
+                                input,
+                                shadowFlow,
+                                _modules,
+                                policy,
+                                desiredTimeoutMs,
+                                remainingMs,
+                                shadowSlotBulkheadLimiter,
+                                shadowLimitBulkheadLimiter,
+                                time);
+                        }
+                        finally
+                        {
+                            Activity.Current = ambientActivity;
+                        }
+                    }
+                    else
+                    {
+                        shadowOutcomeTask = ExecuteWithRetryAsync(
+                            sink,
+                            _flowId,
+                            _slotId,
+                            callId,
+                            moduleTypeId,
+                            call,
+                            input,
+                            shadowFlow,
+                            _modules,
+                            policy,
+                            desiredTimeoutMs,
+                            remainingMs,
+                            shadowSlotBulkheadLimiter,
+                            shadowLimitBulkheadLimiter,
+                            time);
+                    }
 
                     if (shadowOutcomeTask.IsCompletedSuccessfully)
                     {
@@ -473,22 +504,53 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
 
             var startTimestamp = time.GetTimestamp();
 
-            var outcomeTask = ExecuteWithRetryAsync(
-                sink,
-                _flowId,
-                _slotId,
-                callId,
-                moduleTypeId,
-                call,
-                input,
-                _flow,
-                _modules,
-                policy,
-                desiredTimeoutMs,
-                remainingMs,
-                attemptSlotBulkheadLimiter,
-                attemptLimitBulkheadLimiter,
-                time);
+            ValueTask<Outcome<TOut>> outcomeTask;
+            if (callActivity is not null)
+            {
+                Activity.Current = callActivity;
+                try
+                {
+                    outcomeTask = ExecuteWithRetryAsync(
+                        sink,
+                        _flowId,
+                        _slotId,
+                        callId,
+                        moduleTypeId,
+                        call,
+                        input,
+                        _flow,
+                        _modules,
+                        policy,
+                        desiredTimeoutMs,
+                        remainingMs,
+                        attemptSlotBulkheadLimiter,
+                        attemptLimitBulkheadLimiter,
+                        time);
+                }
+                finally
+                {
+                    Activity.Current = ambientActivity;
+                }
+            }
+            else
+            {
+                outcomeTask = ExecuteWithRetryAsync(
+                    sink,
+                    _flowId,
+                    _slotId,
+                    callId,
+                    moduleTypeId,
+                    call,
+                    input,
+                    _flow,
+                    _modules,
+                    policy,
+                    desiredTimeoutMs,
+                    remainingMs,
+                    attemptSlotBulkheadLimiter,
+                    attemptLimitBulkheadLimiter,
+                    time);
+            }
             if (memoTcs is not null)
             {
                 outcomeTask = SetMemoAsync(outcomeTask, memoTcs);

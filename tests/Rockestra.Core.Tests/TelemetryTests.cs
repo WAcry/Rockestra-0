@@ -11,6 +11,10 @@ public sealed class TelemetryTests
         public object? GetService(Type serviceType) => null;
     }
 
+    private const string InnerActivitySourceName = "Rockestra.Core.Tests.Inner";
+    private const string InnerActivityTagKey = "test.inner_id";
+    private static readonly ActivitySource InnerActivitySource = new(InnerActivitySourceName);
+
     private readonly record struct CapturedMeasurement(string InstrumentName, object Value, KeyValuePair<string, object?>[] Tags);
 
     private static bool HasTag(KeyValuePair<string, object?>[] tags, string key, object? value)
@@ -60,6 +64,21 @@ public sealed class TelemetryTests
         public async ValueTask<Outcome<int>> ExecuteAsync(ModuleContext<WaitArgs, int> ctx)
         {
             await Task.Delay(ctx.Args.DelayMs, ctx.CancellationToken);
+            return Outcome<int>.Ok(ctx.Input);
+        }
+    }
+
+    private sealed record InnerActivityArgs(string InnerId);
+
+    private sealed class InnerActivityModule : IModule<InnerActivityArgs, int, int>
+    {
+        public async ValueTask<Outcome<int>> ExecuteAsync(ModuleContext<InnerActivityArgs, int> ctx)
+        {
+            await Task.Yield();
+
+            using var activity = InnerActivitySource.StartActivity("inner", ActivityKind.Internal);
+            activity?.SetTag(InnerActivityTagKey, ctx.Args.InnerId);
+
             return Outcome<int>.Ok(ctx.Input);
         }
     }
@@ -198,6 +217,87 @@ public sealed class TelemetryTests
     }
 
     [Fact]
+    public async Task Parallel_call_span_is_parent_of_module_inner_activity()
+    {
+        var flowId = $"f_{Guid.NewGuid():N}";
+        var slotId = $"s_{Guid.NewGuid():N}";
+        var callId = $"c_{Guid.NewGuid():N}";
+        var innerId = $"i_{Guid.NewGuid():N}";
+
+        var stoppedActivities = new ConcurrentQueue<Activity>();
+        using var activityListener = new ActivityListener
+        {
+            ShouldListenTo = static source =>
+                string.Equals(source.Name, RockestraTelemetry.ActivitySourceName, StringComparison.Ordinal) ||
+                string.Equals(source.Name, InnerActivitySourceName, StringComparison.Ordinal),
+            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            SampleUsingParentId = static (ref ActivityCreationOptions<string> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = activity => stoppedActivities.Enqueue(activity),
+        };
+        ActivitySource.AddActivityListener(activityListener);
+
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<InnerActivityModule, InnerActivityArgs, int, int>(
+                moduleTypeId: "inner",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: new InnerActivityModule())
+            .Build();
+
+        var slotPlans = new PlanInstanceBuilder()
+            .Add(
+                flowId,
+                ParallelSlotPlan
+                    .Create<int, int>(slotId)
+                    .Call(callId, moduleTypeId: "inner", args: new InnerActivityArgs(innerId), enabled: true)
+                    .Build())
+            .Build();
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<int>(
+                flowId,
+                async ctx =>
+                {
+                    var outcomes = await ctx.Slot(slotId)
+                        .Parallel<int, int>()
+                        .Invoke(41);
+
+                    return outcomes[0].Outcome;
+                })
+            .Build();
+
+        var host = new FlowHost(registry, catalog);
+
+        var flow = new FlowContext(
+            services: new EmptyServiceProvider(),
+            cancellationToken: CancellationToken.None,
+            deadline: new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero),
+            timeProvider: TimeProvider.System,
+            slotPlans);
+
+        var outcome = await host.ExecuteAsync<int>(flowId, flow);
+        Assert.Equal(OutcomeKind.Ok, outcome.Kind);
+
+        var stopped = stoppedActivities.ToArray();
+
+        var flowActivity = stopped.Single(a =>
+            string.Equals(a.OperationName, RockestraTelemetry.ActivityNames.Flow, StringComparison.Ordinal) &&
+            Equals(a.GetTagItem(RockestraTelemetry.AttributeKeys.FlowId), flowId));
+
+        var callActivity = stopped.Single(a =>
+            string.Equals(a.OperationName, RockestraTelemetry.ActivityNames.Call, StringComparison.Ordinal) &&
+            Equals(a.GetTagItem(RockestraTelemetry.AttributeKeys.CallId), callId));
+
+        var innerActivity = stopped.Single(a =>
+            string.Equals(a.OperationName, "inner", StringComparison.Ordinal) &&
+            Equals(a.GetTagItem(InnerActivityTagKey), innerId));
+
+        Assert.Equal(flowActivity.TraceId, innerActivity.TraceId);
+        Assert.Equal(callActivity.SpanId, innerActivity.ParentSpanId);
+        Assert.NotEqual(flowActivity.SpanId, innerActivity.ParentSpanId);
+    }
+
+    [Fact]
     public async Task Pipeline_step_tracing_emits_step_spans_and_fail_maps_to_error()
     {
         var flowId = $"f_{Guid.NewGuid():N}";
@@ -309,6 +409,82 @@ public sealed class TelemetryTests
         Assert.Contains(measured, m =>
             string.Equals(m.InstrumentName, RockestraTelemetry.MetricNames.CallOutcome, StringComparison.Ordinal) &&
             HasTag(m.Tags, RockestraTelemetry.AttributeKeys.OutcomeKind, "fail"));
+    }
+
+    [Fact]
+    public async Task Pipeline_step_span_is_parent_of_module_inner_activity()
+    {
+        var flowId = $"f_{Guid.NewGuid():N}";
+        var slotId = $"s_{Guid.NewGuid():N}";
+        var stepId = $"step_{Guid.NewGuid():N}";
+        var innerId = $"i_{Guid.NewGuid():N}";
+
+        var stoppedActivities = new ConcurrentQueue<Activity>();
+        using var activityListener = new ActivityListener
+        {
+            ShouldListenTo = static source =>
+                string.Equals(source.Name, RockestraTelemetry.ActivitySourceName, StringComparison.Ordinal) ||
+                string.Equals(source.Name, InnerActivitySourceName, StringComparison.Ordinal),
+            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            SampleUsingParentId = static (ref ActivityCreationOptions<string> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = activity => stoppedActivities.Enqueue(activity),
+        };
+        ActivitySource.AddActivityListener(activityListener);
+
+        var catalog = new ModuleCatalogBuilder()
+            .AddSingleton<InnerActivityModule, InnerActivityArgs, int, int>(
+                moduleTypeId: "inner",
+                kind: "test",
+                semantics: ModuleSemantics.Idempotent,
+                module: new InnerActivityModule())
+            .Build();
+
+        var slotPlans = new PlanInstanceBuilder()
+            .Add(
+                flowId,
+                PipelineSlotPlan
+                    .Create<int>(slotId)
+                    .Step<InnerActivityArgs>(stepId, moduleTypeId: "inner", args: new InnerActivityArgs(innerId))
+                    .Build())
+            .Build();
+
+        var registry = new FlowRegistryBuilder()
+            .Flow<int>(
+                flowId,
+                async ctx => await ctx.Slot(slotId)
+                    .Pipeline<int, int>()
+                    .Invoke(41))
+            .Build();
+
+        var host = new FlowHost(registry, catalog);
+
+        var flow = new FlowContext(
+            services: new EmptyServiceProvider(),
+            cancellationToken: CancellationToken.None,
+            deadline: new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero),
+            timeProvider: TimeProvider.System,
+            slotPlans);
+
+        var outcome = await host.ExecuteAsync<int>(flowId, flow);
+        Assert.Equal(OutcomeKind.Ok, outcome.Kind);
+
+        var stopped = stoppedActivities.ToArray();
+
+        var flowActivity = stopped.Single(a =>
+            string.Equals(a.OperationName, RockestraTelemetry.ActivityNames.Flow, StringComparison.Ordinal) &&
+            Equals(a.GetTagItem(RockestraTelemetry.AttributeKeys.FlowId), flowId));
+
+        var stepActivity = stopped.Single(a =>
+            string.Equals(a.OperationName, RockestraTelemetry.ActivityNames.Step, StringComparison.Ordinal) &&
+            Equals(a.GetTagItem(RockestraTelemetry.AttributeKeys.StepId), stepId));
+
+        var innerActivity = stopped.Single(a =>
+            string.Equals(a.OperationName, "inner", StringComparison.Ordinal) &&
+            Equals(a.GetTagItem(InnerActivityTagKey), innerId));
+
+        Assert.Equal(flowActivity.TraceId, innerActivity.TraceId);
+        Assert.Equal(stepActivity.SpanId, innerActivity.ParentSpanId);
+        Assert.NotEqual(flowActivity.SpanId, innerActivity.ParentSpanId);
     }
 
     [Fact]

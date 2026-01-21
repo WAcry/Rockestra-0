@@ -494,7 +494,23 @@ public static class PipelineSlotPlan
                     PlanMetadata = flow.PlanMetadata,
                 };
 
-                var shadowOutcomeTask = ExecuteCoreWithRetryAsync<TArgs, TIn, TOut>(flowId, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, shadowFlow, modules, exec, remainingMs);
+                ValueTask<Outcome<TOut>> shadowOutcomeTask;
+                if (stepActivity is not null)
+                {
+                    Activity.Current = stepActivity;
+                    try
+                    {
+                        shadowOutcomeTask = ExecuteCoreWithRetryAsync<TArgs, TIn, TOut>(flowId, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, shadowFlow, modules, exec, remainingMs);
+                    }
+                    finally
+                    {
+                        Activity.Current = ambientActivity;
+                    }
+                }
+                else
+                {
+                    shadowOutcomeTask = ExecuteCoreWithRetryAsync<TArgs, TIn, TOut>(flowId, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, shadowFlow, modules, exec, remainingMs);
+                }
                 if (shadowOutcomeTask.IsCompletedSuccessfully)
                 {
                     flowCancellationRegistration.Dispose();
@@ -556,7 +572,25 @@ public static class PipelineSlotPlan
                     return ReturnTask(new ValueTask<Outcome<TOut>>(memoTask));
                 }
 
-                return ReturnTask(ExecuteAndSetMemoAsync(memoTcs!, flowId, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs));
+                ValueTask<Outcome<TOut>> memoLeaderTask;
+                if (stepActivity is not null)
+                {
+                    Activity.Current = stepActivity;
+                    try
+                    {
+                        memoLeaderTask = ExecuteAndSetMemoAsync(memoTcs!, flowId, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs);
+                    }
+                    finally
+                    {
+                        Activity.Current = ambientActivity;
+                    }
+                }
+                else
+                {
+                    memoLeaderTask = ExecuteAndSetMemoAsync(memoTcs!, flowId, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs);
+                }
+
+                return ReturnTask(memoLeaderTask);
             }
 
             if (exec.Memo.TryGetCompletedTask<TOut>(memoKey, out var completedTask))
@@ -564,7 +598,23 @@ public static class PipelineSlotPlan
                 return ReturnTask(new ValueTask<Outcome<TOut>>(completedTask));
             }
 
-            var outcomeTask = ExecuteCoreWithRetryAsync<TArgs, TIn, TOut>(flowId, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs);
+            ValueTask<Outcome<TOut>> outcomeTask;
+            if (stepActivity is not null)
+            {
+                Activity.Current = stepActivity;
+                try
+                {
+                    outcomeTask = ExecuteCoreWithRetryAsync<TArgs, TIn, TOut>(flowId, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs);
+                }
+                finally
+                {
+                    Activity.Current = ambientActivity;
+                }
+            }
+            else
+            {
+                outcomeTask = ExecuteCoreWithRetryAsync<TArgs, TIn, TOut>(flowId, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs);
+            }
             if (outcomeTask.IsCompletedSuccessfully)
             {
                 var outcome = outcomeTask.Result;
@@ -575,7 +625,25 @@ public static class PipelineSlotPlan
             return ReturnTask(ExecuteAndStoreCompletedMemoAsync(outcomeTask, exec.Memo, memoKey));
         }
 
-        return ReturnTask(ExecuteCoreWithRetryAsync<TArgs, TIn, TOut>(flowId, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs));
+        ValueTask<Outcome<TOut>> noMemoTask;
+        if (stepActivity is not null)
+        {
+            Activity.Current = stepActivity;
+            try
+            {
+                noMemoTask = ExecuteCoreWithRetryAsync<TArgs, TIn, TOut>(flowId, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs);
+            }
+            finally
+            {
+                Activity.Current = ambientActivity;
+            }
+        }
+        else
+        {
+            noMemoTask = ExecuteCoreWithRetryAsync<TArgs, TIn, TOut>(flowId, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs);
+        }
+
+        return ReturnTask(noMemoTask);
 
         static ValueTask<Outcome<TOut>> FinalizeStepOutcomeTask(
             ValueTask<Outcome<TOut>> task,
