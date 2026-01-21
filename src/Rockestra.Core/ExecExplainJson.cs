@@ -50,9 +50,24 @@ public static class ExecExplainJson
 
         writer.WriteStartArray("slots");
         var slots = explain.Slots;
-        for (var i = 0; i < slots.Count; i++)
+        if (slots.Count == 1)
         {
-            WriteSlot(writer, slots[i]);
+            WriteSlot(writer, slots[0]);
+        }
+        else if (slots.Count > 1)
+        {
+            var ordered = new ExecExplainSlot[slots.Count];
+            for (var i = 0; i < slots.Count; i++)
+            {
+                ordered[i] = slots[i];
+            }
+
+            Array.Sort(ordered, static (a, b) => StringComparer.Ordinal.Compare(a.SlotId, b.SlotId));
+
+            for (var i = 0; i < ordered.Length; i++)
+            {
+                WriteSlot(writer, ordered[i]);
+            }
         }
         writer.WriteEndArray();
 
