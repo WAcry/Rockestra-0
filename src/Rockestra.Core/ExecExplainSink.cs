@@ -14,11 +14,14 @@ internal sealed class ExecExplainSink : IRockestraSink
     private readonly ExecutionExplain _explain;
     private readonly TimeProvider _timeProvider;
     private readonly int _maxAttemptEventsTotal;
+    private readonly int _maxSlots;
+    private readonly int _maxNodesPerSlot;
 
     private readonly System.Collections.Concurrent.ConcurrentDictionary<NodeKey, ExecExplainNode> _nodes = new();
     private int _attemptEventCount;
+    private int _slotCount;
 
-    public ExecExplainSink(ExecutionExplain explain, TimeProvider timeProvider)
+    public ExecExplainSink(ExecutionExplain explain, TimeProvider timeProvider, ExecExplainEntryCaps entryCaps)
     {
         ArgumentNullException.ThrowIfNull(explain);
         ArgumentNullException.ThrowIfNull(timeProvider);
@@ -26,6 +29,8 @@ internal sealed class ExecExplainSink : IRockestraSink
         _explain = explain;
         _timeProvider = timeProvider;
         _maxAttemptEventsTotal = ExecExplainSinkDefaults.MaxAttemptEventsTotal;
+        _maxSlots = entryCaps.MaxSlots;
+        _maxNodesPerSlot = entryCaps.MaxNodesPerSlot;
     }
 
     public void Write<TEvent>(in TEvent evt)
@@ -107,11 +112,22 @@ internal sealed class ExecExplainSink : IRockestraSink
             return;
         }
 
+        if (!TryAcquireSlotBudget())
+        {
+            return;
+        }
+
         var maxAttempts = _explain.Level >= ExplainLevel.Standard ? _explain.MaxAttemptsPerNode : 1;
 
         var calls = plan.Calls;
-        var nodes = new ExecExplainNode[calls.Length];
-        for (var i = 0; i < calls.Length; i++)
+        var maxNodes = Math.Min(calls.Length, _maxNodesPerSlot);
+        if (maxNodes < calls.Length)
+        {
+            _explain.Truncated = true;
+        }
+
+        var nodes = maxNodes == 0 ? Array.Empty<ExecExplainNode>() : new ExecExplainNode[maxNodes];
+        for (var i = 0; i < maxNodes; i++)
         {
             var call = calls[i];
             nodes[i] = new ExecExplainNode(
@@ -141,11 +157,22 @@ internal sealed class ExecExplainSink : IRockestraSink
             return;
         }
 
+        if (!TryAcquireSlotBudget())
+        {
+            return;
+        }
+
         var maxAttempts = _explain.Level >= ExplainLevel.Standard ? _explain.MaxAttemptsPerNode : 1;
 
         var steps = plan.Steps;
-        var nodes = new ExecExplainNode[steps.Length];
-        for (var i = 0; i < steps.Length; i++)
+        var maxNodes = Math.Min(steps.Length, _maxNodesPerSlot);
+        if (maxNodes < steps.Length)
+        {
+            _explain.Truncated = true;
+        }
+
+        var nodes = maxNodes == 0 ? Array.Empty<ExecExplainNode>() : new ExecExplainNode[maxNodes];
+        for (var i = 0; i < maxNodes; i++)
         {
             var step = steps[i];
             var enabled = !step.IsOptional || step.DefaultEnabled;
@@ -178,12 +205,18 @@ internal sealed class ExecExplainSink : IRockestraSink
         }
 
         var nodes = slot.Nodes;
-        if (nodes.Length != results.Length)
+        var max = Math.Min(nodes.Length, results.Length);
+        if (max == 0)
         {
             return;
         }
 
-        for (var i = 0; i < nodes.Length; i++)
+        if (nodes.Length != results.Length)
+        {
+            _explain.Truncated = true;
+        }
+
+        for (var i = 0; i < max; i++)
         {
             var node = nodes[i];
             var call = results[i];
@@ -262,6 +295,17 @@ internal sealed class ExecExplainSink : IRockestraSink
         node.SetWinnerAttemptOrdinal(winner.WinnerAttemptOrdinal);
     }
 
+    private bool TryAcquireSlotBudget()
+    {
+        if (Interlocked.Increment(ref _slotCount) <= _maxSlots)
+        {
+            return true;
+        }
+
+        _explain.Truncated = true;
+        return false;
+    }
+
     private static string? NormalizeOutcomeCode(string code) => string.IsNullOrEmpty(code) ? null : code;
 
     private readonly record struct NodeKey(string SlotId, string NodeId, ExecExplainNodeKind Kind);
@@ -288,4 +332,3 @@ internal sealed class MultiplexSink : IRockestraSink
         Second.Write(in evt);
     }
 }
-

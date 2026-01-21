@@ -127,6 +127,9 @@ public sealed class FlowContext
     }
 
     public void EnableExecExplain(ExplainLevel level)
+        => EnableExecExplain(level, entryCaps: default);
+
+    public void EnableExecExplain(ExplainLevel level, ExecExplainEntryCaps entryCaps)
     {
         if (level == ExplainLevel.None)
         {
@@ -146,7 +149,7 @@ public sealed class FlowContext
         var explain = new ExecutionExplain(level, maxAttemptsPerNode: ExecExplainSinkDefaults.MaxAttemptsPerNode);
         ExecExplainSink.InitializeTraceIds(explain);
 
-        var sink = new ExecExplainSink(explain, TimeProvider);
+        var sink = new ExecExplainSink(explain, TimeProvider, entryCaps);
         sink.SetPlanMetadata(in _planMetadata);
 
         _execExplain = explain;
