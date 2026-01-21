@@ -119,6 +119,78 @@ internal enum ExecExplainNodeKind : byte
     Step = 1,
 }
 
+internal enum ExecExplainTimeoutCode : byte
+{
+    Unset = 0,
+    Timeout = 1,
+    DeadlineTimeout = 2,
+}
+
+internal enum ExecExplainGateDecision : byte
+{
+    In = 0,
+    Out = 1,
+}
+
+internal enum ExecExplainGateReason : byte
+{
+    NotEnabled = 0,
+    AttrsMismatch = 1,
+    AttrsMatch = 2,
+    RolloutPercent0 = 3,
+    RolloutPercent100 = 4,
+    RolloutSubjectMissing = 5,
+    RolloutIn = 6,
+    RolloutOut = 7,
+}
+
+internal enum ExecExplainMemoDecision : byte
+{
+    Hit = 0,
+    Miss = 1,
+}
+
+internal enum ExecExplainMemoReason : byte
+{
+    NotEnabled = 0,
+    CompletedHit = 1,
+    CompletedStore = 2,
+    SingleflightFollower = 3,
+    SingleflightLeader = 4,
+}
+
+internal enum ExecExplainBulkheadDecision : byte
+{
+    Accepted = 0,
+    Rejected = 1,
+}
+
+internal enum ExecExplainBulkheadReason : byte
+{
+    NotEnabled = 0,
+    SlotAcquired = 1,
+    SlotRejected = 2,
+    LimitAcquired = 3,
+    LimitRejected = 4,
+}
+
+internal enum ExecExplainShadowDecision : byte
+{
+    Sampled = 0,
+    NotSampled = 1,
+}
+
+internal enum ExecExplainShadowReason : byte
+{
+    NotEnabled = 0,
+    SampleRate0 = 1,
+    SampleRate100 = 2,
+    MissingSubject = 3,
+    DeterministicIn = 4,
+    DeterministicOut = 5,
+    Random = 6,
+}
+
 internal sealed class ExecExplainSlot
 {
     private readonly ExecExplainNode[] _nodes;
@@ -154,6 +226,30 @@ internal sealed class ExecExplainNode
     private readonly string _id;
     private readonly string _moduleTypeId;
     private readonly ExecExplainNodeKind _nodeKind;
+
+    private int _effectiveTimeoutMs;
+    private int _effectiveTimeoutCode;
+
+    private int _retryMaxAttempts = 1;
+    private int _retryOn;
+    private int _hedgeDelayMs;
+    private int _hedgeMaxHedges;
+
+    private int _shadowPolicyEnabled;
+    private int _shadowSampleRate;
+    private int _shadowTimeoutMs;
+    private int _shadowCapMs;
+    private int _shadowJoin;
+    private int _shadowDeterministic;
+
+    private int _gateDecision = (int)ExecExplainGateDecision.In;
+    private int _gateReason = (int)ExecExplainGateReason.NotEnabled;
+    private int _memoDecision = (int)ExecExplainMemoDecision.Miss;
+    private int _memoReason = (int)ExecExplainMemoReason.NotEnabled;
+    private int _bulkheadDecision = (int)ExecExplainBulkheadDecision.Accepted;
+    private int _bulkheadReason = (int)ExecExplainBulkheadReason.NotEnabled;
+    private int _shadowDecision = (int)ExecExplainShadowDecision.NotSampled;
+    private int _shadowReason = (int)ExecExplainShadowReason.NotEnabled;
 
     private int _enabled;
     private int _latencyMs;
@@ -193,6 +289,47 @@ internal sealed class ExecExplainNode
 
     public string ModuleTypeId => _moduleTypeId;
 
+    public int EffectiveTimeoutMs => Volatile.Read(ref _effectiveTimeoutMs);
+
+    public ExecExplainTimeoutCode EffectiveTimeoutCode
+        => (ExecExplainTimeoutCode)Volatile.Read(ref _effectiveTimeoutCode);
+
+    public int RetryMaxAttempts => Volatile.Read(ref _retryMaxAttempts);
+
+    public RetryOn RetryOn => (RetryOn)Volatile.Read(ref _retryOn);
+
+    public int HedgeDelayMs => Volatile.Read(ref _hedgeDelayMs);
+
+    public int HedgeMaxHedges => Volatile.Read(ref _hedgeMaxHedges);
+
+    public bool ShadowPolicyEnabled => Volatile.Read(ref _shadowPolicyEnabled) != 0;
+
+    public int ShadowSampleRate => Volatile.Read(ref _shadowSampleRate);
+
+    public int ShadowTimeoutMs => Volatile.Read(ref _shadowTimeoutMs);
+
+    public int ShadowCapMs => Volatile.Read(ref _shadowCapMs);
+
+    public ShadowJoinMode ShadowJoin => (ShadowJoinMode)Volatile.Read(ref _shadowJoin);
+
+    public bool ShadowDeterministic => Volatile.Read(ref _shadowDeterministic) != 0;
+
+    public ExecExplainGateDecision GateDecision => (ExecExplainGateDecision)Volatile.Read(ref _gateDecision);
+
+    public ExecExplainGateReason GateReason => (ExecExplainGateReason)Volatile.Read(ref _gateReason);
+
+    public ExecExplainMemoDecision MemoDecision => (ExecExplainMemoDecision)Volatile.Read(ref _memoDecision);
+
+    public ExecExplainMemoReason MemoReason => (ExecExplainMemoReason)Volatile.Read(ref _memoReason);
+
+    public ExecExplainBulkheadDecision BulkheadDecision => (ExecExplainBulkheadDecision)Volatile.Read(ref _bulkheadDecision);
+
+    public ExecExplainBulkheadReason BulkheadReason => (ExecExplainBulkheadReason)Volatile.Read(ref _bulkheadReason);
+
+    public ExecExplainShadowDecision ShadowDecision => (ExecExplainShadowDecision)Volatile.Read(ref _shadowDecision);
+
+    public ExecExplainShadowReason ShadowReason => (ExecExplainShadowReason)Volatile.Read(ref _shadowReason);
+
     public bool Enabled => Volatile.Read(ref _enabled) != 0;
 
     public int LatencyMs => Volatile.Read(ref _latencyMs);
@@ -210,6 +347,78 @@ internal sealed class ExecExplainNode
     public int MaxAttemptOrdinal => Volatile.Read(ref _maxAttemptOrdinal);
 
     public void SetEnabled(bool enabled) => Volatile.Write(ref _enabled, enabled ? 1 : 0);
+
+    public void CapturePolicy(in CallPolicy policy)
+    {
+        Volatile.Write(ref _retryMaxAttempts, policy.Retry.MaxAttempts);
+        Volatile.Write(ref _retryOn, (int)policy.Retry.On);
+        Volatile.Write(ref _hedgeDelayMs, policy.Hedge.DelayMs);
+        Volatile.Write(ref _hedgeMaxHedges, policy.Hedge.MaxHedges);
+
+        var shadow = policy.Shadow;
+        Volatile.Write(ref _shadowPolicyEnabled, shadow.IsEnabled ? 1 : 0);
+        Volatile.Write(ref _shadowSampleRate, shadow.SampleRate);
+        Volatile.Write(ref _shadowTimeoutMs, shadow.TimeoutMs);
+        Volatile.Write(ref _shadowCapMs, shadow.CapMs);
+        Volatile.Write(ref _shadowJoin, (int)shadow.Join);
+        Volatile.Write(ref _shadowDeterministic, shadow.IsDeterministic ? 1 : 0);
+    }
+
+    public void TrySetEffectiveTimeout(int timeoutMs, ExecExplainTimeoutCode code)
+    {
+        if (timeoutMs < 0)
+        {
+            timeoutMs = 0;
+        }
+
+        if (code == ExecExplainTimeoutCode.Unset)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _effectiveTimeoutCode, (int)code, (int)ExecExplainTimeoutCode.Unset) != (int)ExecExplainTimeoutCode.Unset)
+        {
+            return;
+        }
+
+        Volatile.Write(ref _effectiveTimeoutMs, timeoutMs);
+    }
+
+    public void SetGateDecision(ExecExplainGateDecision decision, ExecExplainGateReason reason)
+    {
+        Volatile.Write(ref _gateDecision, (int)decision);
+        Volatile.Write(ref _gateReason, (int)reason);
+    }
+
+    public void SetMemoDecision(ExecExplainMemoDecision decision, ExecExplainMemoReason reason)
+    {
+        Volatile.Write(ref _memoDecision, (int)decision);
+        Volatile.Write(ref _memoReason, (int)reason);
+    }
+
+    public void SetBulkheadDecision(ExecExplainBulkheadDecision decision, ExecExplainBulkheadReason reason)
+    {
+        if (decision == ExecExplainBulkheadDecision.Rejected)
+        {
+            Volatile.Write(ref _bulkheadDecision, (int)decision);
+            Volatile.Write(ref _bulkheadReason, (int)reason);
+            return;
+        }
+
+        if (BulkheadDecision == ExecExplainBulkheadDecision.Rejected)
+        {
+            return;
+        }
+
+        Volatile.Write(ref _bulkheadDecision, (int)decision);
+        Volatile.Write(ref _bulkheadReason, (int)reason);
+    }
+
+    public void SetShadowDecision(ExecExplainShadowDecision decision, ExecExplainShadowReason reason)
+    {
+        Volatile.Write(ref _shadowDecision, (int)decision);
+        Volatile.Write(ref _shadowReason, (int)reason);
+    }
 
     public void SetOutcome(int latencyMs, in OutcomeInfo outcome)
     {

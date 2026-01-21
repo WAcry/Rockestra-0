@@ -406,34 +406,48 @@ public static class PipelineSlotPlan
         ValueTask<Outcome<TOut>> ReturnTask(ValueTask<Outcome<TOut>> task)
             => emitTelemetry ? FinalizeStepOutcomeTask(task, stepActivity, stepStartTimestamp, flow.TimeProvider) : task;
 
+        var execExplain = flow.ExecExplainSink;
+
         var shadow = policy.Shadow;
         var isShadow = shadow.IsEnabled;
 
         var needAttrs = policy.Gate.IsEnabled || (isShadow && shadow.IsDeterministic);
         var attrs = needAttrs ? FlowAttributesProvider.Get(flow) : FlowAttributesProvider.Empty;
 
-        if (policy.Gate.IsEnabled && !GateEvaluator.IsInGate(policy.Gate, attrs))
+        if (policy.Gate.IsEnabled)
         {
-            if (typeof(TIn) == typeof(TOut))
-            {
-                var value = System.Runtime.CompilerServices.Unsafe.As<TIn, TOut>(ref input);
-                var outcome = inputKind == OutcomeKind.Fallback ? Outcome<TOut>.Fallback(value) : Outcome<TOut>.Ok(value);
-                return ReturnOutcome(outcome);
-            }
+            var gateEval = GateEvaluator.Evaluate(policy.Gate, attrs);
+            execExplain?.RecordGateDecision(slotId, stepId, ExecExplainNodeKind.Step, gateEval.Decision, gateEval.Reason);
 
-            return ReturnOutcome(Outcome<TOut>.Skipped(OutcomeCodes.GateOut));
+            if (!gateEval.IsInGate)
+            {
+                if (typeof(TIn) == typeof(TOut))
+                {
+                    var value = System.Runtime.CompilerServices.Unsafe.As<TIn, TOut>(ref input);
+                    var outcome = inputKind == OutcomeKind.Fallback ? Outcome<TOut>.Fallback(value) : Outcome<TOut>.Ok(value);
+                    return ReturnOutcome(outcome);
+                }
+
+                return ReturnOutcome(Outcome<TOut>.Skipped(OutcomeCodes.GateOut));
+            }
         }
 
-        if (isShadow && !ShadowExecution.IsSampled(shadow, attrs))
+        if (isShadow)
         {
-            if (typeof(TIn) == typeof(TOut))
-            {
-                var value = System.Runtime.CompilerServices.Unsafe.As<TIn, TOut>(ref input);
-                var outcome = inputKind == OutcomeKind.Fallback ? Outcome<TOut>.Fallback(value) : Outcome<TOut>.Ok(value);
-                return ReturnOutcome(outcome);
-            }
+            var sampling = ShadowExecution.Evaluate(shadow, attrs);
+            execExplain?.RecordShadowDecision(slotId, stepId, ExecExplainNodeKind.Step, sampling.Decision, sampling.Reason);
 
-            return ReturnOutcome(Outcome<TOut>.Skipped(ShadowExecution.NotSampledCode));
+            if (!sampling.IsSampled)
+            {
+                if (typeof(TIn) == typeof(TOut))
+                {
+                    var value = System.Runtime.CompilerServices.Unsafe.As<TIn, TOut>(ref input);
+                    var outcome = inputKind == OutcomeKind.Fallback ? Outcome<TOut>.Fallback(value) : Outcome<TOut>.Ok(value);
+                    return ReturnOutcome(outcome);
+                }
+
+                return ReturnOutcome(Outcome<TOut>.Skipped(ShadowExecution.NotSampledCode));
+            }
         }
 
         var remainingMs = GetRemainingBudgetMs(flow.TimeProvider, flow.Deadline);
@@ -455,6 +469,12 @@ public static class PipelineSlotPlan
         }
 
         var desiredTimeoutMs = (isShadow && shadow.TimeoutMs > 0) ? shadow.TimeoutMs : policy.TimeoutMs;
+
+        if (execExplain is not null)
+        {
+            var (effectiveTimeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(desiredTimeoutMs, remainingMs);
+            execExplain.RecordEffectiveTimeout(slotId, stepId, ExecExplainNodeKind.Step, effectiveTimeoutMs, ToExecExplainTimeoutCode(timeoutCode));
+        }
 
         if (isShadow)
         {
@@ -563,14 +583,18 @@ public static class PipelineSlotPlan
             {
                 if (exec.Memo.TryGetTask<TOut>(memoKey, out var memoTask))
                 {
+                    execExplain?.RecordMemoDecision(slotId, stepId, ExecExplainNodeKind.Step, ExecExplainMemoDecision.Hit, ExecExplainMemoReason.SingleflightFollower);
                     return ReturnTask(new ValueTask<Outcome<TOut>>(memoTask));
                 }
 
                 var memoTcs = exec.Memo.GetOrAddSingleflight<TOut>(memoKey, out memoTask, out var isLeader);
                 if (!isLeader)
                 {
+                    execExplain?.RecordMemoDecision(slotId, stepId, ExecExplainNodeKind.Step, ExecExplainMemoDecision.Hit, ExecExplainMemoReason.SingleflightFollower);
                     return ReturnTask(new ValueTask<Outcome<TOut>>(memoTask));
                 }
+
+                execExplain?.RecordMemoDecision(slotId, stepId, ExecExplainNodeKind.Step, ExecExplainMemoDecision.Miss, ExecExplainMemoReason.SingleflightLeader);
 
                 ValueTask<Outcome<TOut>> memoLeaderTask;
                 if (stepActivity is not null)
@@ -595,8 +619,11 @@ public static class PipelineSlotPlan
 
             if (exec.Memo.TryGetCompletedTask<TOut>(memoKey, out var completedTask))
             {
+                execExplain?.RecordMemoDecision(slotId, stepId, ExecExplainNodeKind.Step, ExecExplainMemoDecision.Hit, ExecExplainMemoReason.CompletedHit);
                 return ReturnTask(new ValueTask<Outcome<TOut>>(completedTask));
             }
+
+            execExplain?.RecordMemoDecision(slotId, stepId, ExecExplainNodeKind.Step, ExecExplainMemoDecision.Miss, ExecExplainMemoReason.CompletedStore);
 
             ValueTask<Outcome<TOut>> outcomeTask;
             if (stepActivity is not null)
@@ -1566,6 +1593,8 @@ public static class PipelineSlotPlan
         string timeoutCode)
         where TArgs : notnull
     {
+        var execExplain = flow.ExecExplainSink;
+
         BulkheadLimiter? slotBulkhead = null;
         BulkheadLimiter? limitBulkhead = null;
 
@@ -1574,6 +1603,7 @@ public static class PipelineSlotPlan
             slotBulkhead = exec.Bulkheads.GetOrAdd($"slot:{slotId}", slotMaxConcurrency);
             if (!slotBulkhead.TryAcquire())
             {
+                execExplain?.RecordBulkheadDecision(slotId, stepId, ExecExplainNodeKind.Step, ExecExplainBulkheadDecision.Rejected, ExecExplainBulkheadReason.SlotRejected);
                 return (Task.FromResult(Outcome<TOut>.Rejected(OutcomeCodes.BulkheadRejected)), AttemptCts: null);
             }
 
@@ -1584,9 +1614,17 @@ public static class PipelineSlotPlan
                 if (!limitBulkhead.TryAcquire())
                 {
                     slotBulkhead.Release();
+                    execExplain?.RecordBulkheadDecision(slotId, stepId, ExecExplainNodeKind.Step, ExecExplainBulkheadDecision.Rejected, ExecExplainBulkheadReason.LimitRejected);
                     return (Task.FromResult(Outcome<TOut>.Rejected(OutcomeCodes.BulkheadRejected)), AttemptCts: null);
                 }
             }
+
+            execExplain?.RecordBulkheadDecision(
+                slotId,
+                stepId,
+                ExecExplainNodeKind.Step,
+                ExecExplainBulkheadDecision.Accepted,
+                limitKey is not null ? ExecExplainBulkheadReason.LimitAcquired : ExecExplainBulkheadReason.SlotAcquired);
         }
 
         var ctsPool = CancellationTokenSourcePool.Create(flow.TimeProvider);
@@ -1702,6 +1740,8 @@ public static class PipelineSlotPlan
         int remainingMs)
         where TArgs : notnull
     {
+        var execExplain = flow.ExecExplainSink;
+
         BulkheadLimiter? slotBulkhead = null;
         BulkheadLimiter? limitBulkhead = null;
 
@@ -1710,6 +1750,7 @@ public static class PipelineSlotPlan
             slotBulkhead = exec.Bulkheads.GetOrAdd($"slot:{slotId}", slotMaxConcurrency);
             if (!slotBulkhead.TryAcquire())
             {
+                execExplain?.RecordBulkheadDecision(slotId, stepId, ExecExplainNodeKind.Step, ExecExplainBulkheadDecision.Rejected, ExecExplainBulkheadReason.SlotRejected);
                 return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Rejected(OutcomeCodes.BulkheadRejected));
             }
 
@@ -1720,9 +1761,17 @@ public static class PipelineSlotPlan
                 if (!limitBulkhead.TryAcquire())
                 {
                     slotBulkhead.Release();
+                    execExplain?.RecordBulkheadDecision(slotId, stepId, ExecExplainNodeKind.Step, ExecExplainBulkheadDecision.Rejected, ExecExplainBulkheadReason.LimitRejected);
                     return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Rejected(OutcomeCodes.BulkheadRejected));
                 }
             }
+
+            execExplain?.RecordBulkheadDecision(
+                slotId,
+                stepId,
+                ExecExplainNodeKind.Step,
+                ExecExplainBulkheadDecision.Accepted,
+                limitKey is not null ? ExecExplainBulkheadReason.LimitAcquired : ExecExplainBulkheadReason.SlotAcquired);
         }
 
         var (effectiveTimeoutMs, timeoutCode) = ComputeEffectiveTimeoutMs(desiredTimeoutMs, remainingMs);
@@ -1848,6 +1897,13 @@ public static class PipelineSlotPlan
 
         return (desiredTimeoutMs, OutcomeCodes.Timeout);
     }
+
+    private static ExecExplainTimeoutCode ToExecExplainTimeoutCode(string timeoutCode)
+        => string.Equals(timeoutCode, OutcomeCodes.Timeout, StringComparison.Ordinal)
+            ? ExecExplainTimeoutCode.Timeout
+            : string.Equals(timeoutCode, OutcomeCodes.DeadlineTimeout, StringComparison.Ordinal)
+                ? ExecExplainTimeoutCode.DeadlineTimeout
+                : ExecExplainTimeoutCode.Unset;
 
     private static int ComputeMaxAttemptsTotal(CallPolicy policy)
     {

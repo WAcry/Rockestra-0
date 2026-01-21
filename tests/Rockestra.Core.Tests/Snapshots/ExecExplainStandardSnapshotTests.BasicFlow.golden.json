@@ -22,6 +22,46 @@
           "call_id": "c_retry",
           "module_type_id": "retry_mod",
           "enabled": true,
+          "effective_policies": {
+            "timeout_ms": 10000,
+            "timeout_code": "deadline_timeout",
+            "retry": {
+              "enabled": true,
+              "max_attempts": 2,
+              "on": [
+                "fail"
+              ]
+            },
+            "hedge": {
+              "enabled": false,
+              "delay_ms": 0,
+              "max_hedges": 0
+            },
+            "shadow": {
+              "enabled": false,
+              "sample_rate": 0,
+              "timeout_ms": 0,
+              "cap_ms": 0,
+              "join": "flow_end",
+              "deterministic": false
+            }
+          },
+          "gate": {
+            "decision": "in",
+            "reason": "not_enabled"
+          },
+          "memo": {
+            "decision": "miss",
+            "reason": "not_enabled"
+          },
+          "bulkhead": {
+            "decision": "accepted",
+            "reason": "not_enabled"
+          },
+          "shadow": {
+            "decision": "not_sampled",
+            "reason": "not_enabled"
+          },
           "latency_ms": 10,
           "outcome": {
             "kind": "ok"
@@ -51,6 +91,44 @@
           "call_id": "c_hedge",
           "module_type_id": "hedge_mod",
           "enabled": true,
+          "effective_policies": {
+            "timeout_ms": 10000,
+            "timeout_code": "deadline_timeout",
+            "retry": {
+              "enabled": false,
+              "max_attempts": 1,
+              "on": []
+            },
+            "hedge": {
+              "enabled": true,
+              "delay_ms": 10,
+              "max_hedges": 1
+            },
+            "shadow": {
+              "enabled": false,
+              "sample_rate": 0,
+              "timeout_ms": 0,
+              "cap_ms": 0,
+              "join": "flow_end",
+              "deterministic": false
+            }
+          },
+          "gate": {
+            "decision": "in",
+            "reason": "not_enabled"
+          },
+          "memo": {
+            "decision": "miss",
+            "reason": "not_enabled"
+          },
+          "bulkhead": {
+            "decision": "accepted",
+            "reason": "not_enabled"
+          },
+          "shadow": {
+            "decision": "not_sampled",
+            "reason": "not_enabled"
+          },
           "latency_ms": 10,
           "outcome": {
             "kind": "ok"
@@ -91,6 +169,44 @@
           "step_id": "s1",
           "module_type_id": "pipe_add_1",
           "enabled": true,
+          "effective_policies": {
+            "timeout_ms": 9990,
+            "timeout_code": "deadline_timeout",
+            "retry": {
+              "enabled": false,
+              "max_attempts": 1,
+              "on": []
+            },
+            "hedge": {
+              "enabled": false,
+              "delay_ms": 0,
+              "max_hedges": 0
+            },
+            "shadow": {
+              "enabled": false,
+              "sample_rate": 0,
+              "timeout_ms": 0,
+              "cap_ms": 0,
+              "join": "flow_end",
+              "deterministic": false
+            }
+          },
+          "gate": {
+            "decision": "in",
+            "reason": "not_enabled"
+          },
+          "memo": {
+            "decision": "miss",
+            "reason": "not_enabled"
+          },
+          "bulkhead": {
+            "decision": "accepted",
+            "reason": "not_enabled"
+          },
+          "shadow": {
+            "decision": "not_sampled",
+            "reason": "not_enabled"
+          },
           "latency_ms": 0,
           "outcome": {
             "kind": "ok"
@@ -101,6 +217,44 @@
           "step_id": "s2",
           "module_type_id": "pipe_add_2",
           "enabled": true,
+          "effective_policies": {
+            "timeout_ms": 9990,
+            "timeout_code": "deadline_timeout",
+            "retry": {
+              "enabled": false,
+              "max_attempts": 1,
+              "on": []
+            },
+            "hedge": {
+              "enabled": false,
+              "delay_ms": 0,
+              "max_hedges": 0
+            },
+            "shadow": {
+              "enabled": false,
+              "sample_rate": 0,
+              "timeout_ms": 0,
+              "cap_ms": 0,
+              "join": "flow_end",
+              "deterministic": false
+            }
+          },
+          "gate": {
+            "decision": "in",
+            "reason": "not_enabled"
+          },
+          "memo": {
+            "decision": "miss",
+            "reason": "not_enabled"
+          },
+          "bulkhead": {
+            "decision": "accepted",
+            "reason": "not_enabled"
+          },
+          "shadow": {
+            "decision": "not_sampled",
+            "reason": "not_enabled"
+          },
           "latency_ms": 0,
           "outcome": {
             "kind": "ok"

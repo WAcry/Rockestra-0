@@ -76,7 +76,7 @@ public static class ExecExplainJson
         var slots = explain.Slots;
         if (slots.Count == 1)
         {
-            WriteSlot(writer, slots[0]);
+            WriteSlot(writer, slots[0], explain.Level);
         }
         else if (slots.Count > 1)
         {
@@ -90,7 +90,7 @@ public static class ExecExplainJson
 
             for (var i = 0; i < ordered.Length; i++)
             {
-                WriteSlot(writer, ordered[i]);
+                WriteSlot(writer, ordered[i], explain.Level);
             }
         }
         writer.WriteEndArray();
@@ -98,7 +98,7 @@ public static class ExecExplainJson
         writer.WriteEndObject();
     }
 
-    private static void WriteSlot(Utf8JsonWriter writer, ExecExplainSlot slot)
+    private static void WriteSlot(Utf8JsonWriter writer, ExecExplainSlot slot, ExplainLevel level)
     {
         writer.WriteStartObject();
         writer.WriteString("slot_id", slot.SlotId);
@@ -116,7 +116,7 @@ public static class ExecExplainJson
                     continue;
                 }
 
-                WriteCall(writer, in nodes[i]);
+                WriteCall(writer, in nodes[i], level);
             }
             writer.WriteEndArray();
         }
@@ -130,7 +130,7 @@ public static class ExecExplainJson
                     continue;
                 }
 
-                WriteStep(writer, in nodes[i]);
+                WriteStep(writer, in nodes[i], level);
             }
             writer.WriteEndArray();
         }
@@ -138,12 +138,22 @@ public static class ExecExplainJson
         writer.WriteEndObject();
     }
 
-    private static void WriteCall(Utf8JsonWriter writer, in ExecExplainNode node)
+    private static void WriteCall(Utf8JsonWriter writer, in ExecExplainNode node, ExplainLevel level)
     {
         writer.WriteStartObject();
         writer.WriteString("call_id", node.Id);
         writer.WriteString("module_type_id", node.ModuleTypeId);
         writer.WriteBoolean("enabled", node.Enabled);
+
+        if (level >= ExplainLevel.Standard)
+        {
+            WriteEffectivePolicies(writer, in node);
+            WriteGate(writer, in node);
+            WriteMemo(writer, in node);
+            WriteBulkhead(writer, in node);
+            WriteShadow(writer, in node);
+        }
+
         writer.WriteNumber("latency_ms", node.LatencyMs);
 
         WriteOutcome(writer, in node);
@@ -154,12 +164,22 @@ public static class ExecExplainJson
         writer.WriteEndObject();
     }
 
-    private static void WriteStep(Utf8JsonWriter writer, in ExecExplainNode node)
+    private static void WriteStep(Utf8JsonWriter writer, in ExecExplainNode node, ExplainLevel level)
     {
         writer.WriteStartObject();
         writer.WriteString("step_id", node.Id);
         writer.WriteString("module_type_id", node.ModuleTypeId);
         writer.WriteBoolean("enabled", node.Enabled);
+
+        if (level >= ExplainLevel.Standard)
+        {
+            WriteEffectivePolicies(writer, in node);
+            WriteGate(writer, in node);
+            WriteMemo(writer, in node);
+            WriteBulkhead(writer, in node);
+            WriteShadow(writer, in node);
+        }
+
         writer.WriteNumber("latency_ms", node.LatencyMs);
 
         WriteOutcome(writer, in node);
@@ -167,6 +187,87 @@ public static class ExecExplainJson
         WriteWinner(writer, in node);
         WriteAttempts(writer, in node);
 
+        writer.WriteEndObject();
+    }
+
+    private static void WriteEffectivePolicies(Utf8JsonWriter writer, in ExecExplainNode node)
+    {
+        writer.WriteStartObject("effective_policies");
+
+        writer.WriteNumber("timeout_ms", node.EffectiveTimeoutMs);
+        writer.WriteString("timeout_code", ToLowerString(node.EffectiveTimeoutCode));
+
+        writer.WriteStartObject("retry");
+        var retryMaxAttempts = node.RetryMaxAttempts;
+        writer.WriteBoolean("enabled", retryMaxAttempts > 1);
+        writer.WriteNumber("max_attempts", retryMaxAttempts);
+
+        writer.WriteStartArray("on");
+        var retryOn = node.RetryOn;
+        if ((retryOn & RetryOn.Timeout) != 0)
+        {
+            writer.WriteStringValue("timeout");
+        }
+        if ((retryOn & RetryOn.Rejected) != 0)
+        {
+            writer.WriteStringValue("rejected");
+        }
+        if ((retryOn & RetryOn.Fail) != 0)
+        {
+            writer.WriteStringValue("fail");
+        }
+        writer.WriteEndArray();
+
+        writer.WriteEndObject();
+
+        writer.WriteStartObject("hedge");
+        var hedgeMaxHedges = node.HedgeMaxHedges;
+        writer.WriteBoolean("enabled", hedgeMaxHedges > 0);
+        writer.WriteNumber("delay_ms", node.HedgeDelayMs);
+        writer.WriteNumber("max_hedges", hedgeMaxHedges);
+        writer.WriteEndObject();
+
+        writer.WriteStartObject("shadow");
+        writer.WriteBoolean("enabled", node.ShadowPolicyEnabled);
+        writer.WriteNumber("sample_rate", node.ShadowSampleRate);
+        writer.WriteNumber("timeout_ms", node.ShadowTimeoutMs);
+        writer.WriteNumber("cap_ms", node.ShadowCapMs);
+        writer.WriteString("join", ToLowerString(node.ShadowJoin));
+        writer.WriteBoolean("deterministic", node.ShadowDeterministic);
+        writer.WriteEndObject();
+
+        writer.WriteEndObject();
+    }
+
+    private static void WriteGate(Utf8JsonWriter writer, in ExecExplainNode node)
+    {
+        writer.WriteStartObject("gate");
+        writer.WriteString("decision", ToLowerString(node.GateDecision));
+        writer.WriteString("reason", ToLowerString(node.GateReason));
+        writer.WriteEndObject();
+    }
+
+    private static void WriteMemo(Utf8JsonWriter writer, in ExecExplainNode node)
+    {
+        writer.WriteStartObject("memo");
+        writer.WriteString("decision", ToLowerString(node.MemoDecision));
+        writer.WriteString("reason", ToLowerString(node.MemoReason));
+        writer.WriteEndObject();
+    }
+
+    private static void WriteBulkhead(Utf8JsonWriter writer, in ExecExplainNode node)
+    {
+        writer.WriteStartObject("bulkhead");
+        writer.WriteString("decision", ToLowerString(node.BulkheadDecision));
+        writer.WriteString("reason", ToLowerString(node.BulkheadReason));
+        writer.WriteEndObject();
+    }
+
+    private static void WriteShadow(Utf8JsonWriter writer, in ExecExplainNode node)
+    {
+        writer.WriteStartObject("shadow");
+        writer.WriteString("decision", ToLowerString(node.ShadowDecision));
+        writer.WriteString("reason", ToLowerString(node.ShadowReason));
         writer.WriteEndObject();
     }
 
@@ -276,6 +377,104 @@ public static class ExecExplainJson
             AttemptKind.Retry => "retry",
             AttemptKind.Hedge => "hedge",
             _ => kind.ToString().ToLowerInvariant(),
+        };
+
+    private static string ToLowerString(ShadowJoinMode join)
+        => join switch
+        {
+            ShadowJoinMode.FlowEnd => "flow_end",
+            ShadowJoinMode.StepEnd => "step_end",
+            _ => join.ToString().ToLowerInvariant(),
+        };
+
+    private static string ToLowerString(ExecExplainTimeoutCode code)
+        => code switch
+        {
+            ExecExplainTimeoutCode.Timeout => "timeout",
+            ExecExplainTimeoutCode.DeadlineTimeout => "deadline_timeout",
+            ExecExplainTimeoutCode.Unset => "unset",
+            _ => code.ToString().ToLowerInvariant(),
+        };
+
+    private static string ToLowerString(ExecExplainGateDecision decision)
+        => decision switch
+        {
+            ExecExplainGateDecision.In => "in",
+            ExecExplainGateDecision.Out => "out",
+            _ => decision.ToString().ToLowerInvariant(),
+        };
+
+    private static string ToLowerString(ExecExplainGateReason reason)
+        => reason switch
+        {
+            ExecExplainGateReason.NotEnabled => "not_enabled",
+            ExecExplainGateReason.AttrsMismatch => "attrs_mismatch",
+            ExecExplainGateReason.AttrsMatch => "attrs_match",
+            ExecExplainGateReason.RolloutPercent0 => "rollout_percent_0",
+            ExecExplainGateReason.RolloutPercent100 => "rollout_percent_100",
+            ExecExplainGateReason.RolloutSubjectMissing => "rollout_subject_missing",
+            ExecExplainGateReason.RolloutIn => "rollout_in",
+            ExecExplainGateReason.RolloutOut => "rollout_out",
+            _ => reason.ToString().ToLowerInvariant(),
+        };
+
+    private static string ToLowerString(ExecExplainMemoDecision decision)
+        => decision switch
+        {
+            ExecExplainMemoDecision.Hit => "hit",
+            ExecExplainMemoDecision.Miss => "miss",
+            _ => decision.ToString().ToLowerInvariant(),
+        };
+
+    private static string ToLowerString(ExecExplainMemoReason reason)
+        => reason switch
+        {
+            ExecExplainMemoReason.NotEnabled => "not_enabled",
+            ExecExplainMemoReason.CompletedHit => "completed_hit",
+            ExecExplainMemoReason.CompletedStore => "completed_store",
+            ExecExplainMemoReason.SingleflightFollower => "singleflight_follower",
+            ExecExplainMemoReason.SingleflightLeader => "singleflight_leader",
+            _ => reason.ToString().ToLowerInvariant(),
+        };
+
+    private static string ToLowerString(ExecExplainBulkheadDecision decision)
+        => decision switch
+        {
+            ExecExplainBulkheadDecision.Accepted => "accepted",
+            ExecExplainBulkheadDecision.Rejected => "rejected",
+            _ => decision.ToString().ToLowerInvariant(),
+        };
+
+    private static string ToLowerString(ExecExplainBulkheadReason reason)
+        => reason switch
+        {
+            ExecExplainBulkheadReason.NotEnabled => "not_enabled",
+            ExecExplainBulkheadReason.SlotAcquired => "slot_acquired",
+            ExecExplainBulkheadReason.SlotRejected => "slot_rejected",
+            ExecExplainBulkheadReason.LimitAcquired => "limit_acquired",
+            ExecExplainBulkheadReason.LimitRejected => "limit_rejected",
+            _ => reason.ToString().ToLowerInvariant(),
+        };
+
+    private static string ToLowerString(ExecExplainShadowDecision decision)
+        => decision switch
+        {
+            ExecExplainShadowDecision.Sampled => "sampled",
+            ExecExplainShadowDecision.NotSampled => "not_sampled",
+            _ => decision.ToString().ToLowerInvariant(),
+        };
+
+    private static string ToLowerString(ExecExplainShadowReason reason)
+        => reason switch
+        {
+            ExecExplainShadowReason.NotEnabled => "not_enabled",
+            ExecExplainShadowReason.SampleRate0 => "sample_rate_0",
+            ExecExplainShadowReason.SampleRate100 => "sample_rate_100",
+            ExecExplainShadowReason.MissingSubject => "missing_subject",
+            ExecExplainShadowReason.DeterministicIn => "deterministic_in",
+            ExecExplainShadowReason.DeterministicOut => "deterministic_out",
+            ExecExplainShadowReason.Random => "random",
+            _ => reason.ToString().ToLowerInvariant(),
         };
 
     private static string ToLowerString(ExecExplainTruncationCause cause)

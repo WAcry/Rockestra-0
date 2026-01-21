@@ -136,12 +136,14 @@ internal sealed class ExecExplainSink : IRockestraSink
         for (var i = 0; i < maxNodes; i++)
         {
             var call = calls[i];
-            nodes[i] = new ExecExplainNode(
+            var node = new ExecExplainNode(
                 ExecExplainNodeKind.Call,
                 id: call.CallId,
                 moduleTypeId: call.ModuleTypeId,
                 enabled: call.Enabled,
                 maxAttemptsPerNode: maxAttempts);
+            node.CapturePolicy(call.Policy);
+            nodes[i] = node;
         }
 
         var slot = _explain.GetOrAddSlot(new ExecExplainSlot(plan.SlotId, SlotKind.Parallel, plan.MaxConcurrency, nodes));
@@ -182,12 +184,14 @@ internal sealed class ExecExplainSink : IRockestraSink
         {
             var step = steps[i];
             var enabled = !step.IsOptional || step.DefaultEnabled;
-            nodes[i] = new ExecExplainNode(
+            var node = new ExecExplainNode(
                 ExecExplainNodeKind.Step,
                 id: step.StepId,
                 moduleTypeId: step.ModuleTypeId,
                 enabled,
                 maxAttemptsPerNode: maxAttempts);
+            node.CapturePolicy(step.Policy);
+            nodes[i] = node;
         }
 
         var slot = _explain.GetOrAddSlot(new ExecExplainSlot(plan.SlotId, SlotKind.Pipeline, plan.MaxConcurrency, nodes));
@@ -238,6 +242,67 @@ internal sealed class ExecExplainSink : IRockestraSink
         }
 
         node.SetOutcome(latencyMs, in outcome);
+    }
+
+    internal void RecordEffectiveTimeout(string slotId, string nodeId, ExecExplainNodeKind nodeKind, int timeoutMs, ExecExplainTimeoutCode code)
+    {
+        if (!TryGetNode(slotId, nodeId, nodeKind, out var node))
+        {
+            return;
+        }
+
+        node.TrySetEffectiveTimeout(timeoutMs, code);
+    }
+
+    internal void RecordGateDecision(string slotId, string nodeId, ExecExplainNodeKind nodeKind, ExecExplainGateDecision decision, ExecExplainGateReason reason)
+    {
+        if (!TryGetNode(slotId, nodeId, nodeKind, out var node))
+        {
+            return;
+        }
+
+        node.SetGateDecision(decision, reason);
+    }
+
+    internal void RecordMemoDecision(string slotId, string nodeId, ExecExplainNodeKind nodeKind, ExecExplainMemoDecision decision, ExecExplainMemoReason reason)
+    {
+        if (!TryGetNode(slotId, nodeId, nodeKind, out var node))
+        {
+            return;
+        }
+
+        node.SetMemoDecision(decision, reason);
+    }
+
+    internal void RecordBulkheadDecision(string slotId, string nodeId, ExecExplainNodeKind nodeKind, ExecExplainBulkheadDecision decision, ExecExplainBulkheadReason reason)
+    {
+        if (!TryGetNode(slotId, nodeId, nodeKind, out var node))
+        {
+            return;
+        }
+
+        node.SetBulkheadDecision(decision, reason);
+    }
+
+    internal void RecordShadowDecision(string slotId, string nodeId, ExecExplainNodeKind nodeKind, ExecExplainShadowDecision decision, ExecExplainShadowReason reason)
+    {
+        if (!TryGetNode(slotId, nodeId, nodeKind, out var node))
+        {
+            return;
+        }
+
+        node.SetShadowDecision(decision, reason);
+    }
+
+    private bool TryGetNode(string slotId, string nodeId, ExecExplainNodeKind kind, out ExecExplainNode node)
+    {
+        if (_nodes.TryGetValue(new NodeKey(slotId, nodeId, kind), out node!))
+        {
+            return true;
+        }
+
+        node = null!;
+        return false;
     }
 
     private void OnAttemptStarted(in AttemptStarted started)
