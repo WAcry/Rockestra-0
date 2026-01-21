@@ -21,6 +21,8 @@ public sealed class FlowHost
         ArgumentException.ThrowIfNullOrEmpty(flowId);
         ArgumentNullException.ThrowIfNull(flowContext);
 
+        flowContext.ExecExplainSink?.SetRequestSummary(flowId, ComputeRemainingDeadlineMs(flowContext.TimeProvider, flowContext.Deadline));
+
         var (slotPlans, planMetadata) = CaptureRequestPlanSnapshot(flowContext);
         var flow = _flows.Get<TOut>(flowId);
 
@@ -305,6 +307,23 @@ public sealed class FlowHost
             }
 
             return (slotPlans, planMetadata);
+        }
+
+        static int ComputeRemainingDeadlineMs(TimeProvider timeProvider, DateTimeOffset deadline)
+        {
+            var remaining = deadline - timeProvider.GetUtcNow();
+            var ms = (long)remaining.TotalMilliseconds;
+            if (ms <= 0)
+            {
+                return 0;
+            }
+
+            if (ms >= int.MaxValue)
+            {
+                return int.MaxValue;
+            }
+
+            return (int)ms;
         }
     }
 }

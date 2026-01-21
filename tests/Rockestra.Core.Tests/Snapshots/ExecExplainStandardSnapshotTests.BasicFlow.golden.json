@@ -10,6 +10,11 @@
     "trace_id": "00000000000000000000000000000000",
     "span_id": "0000000000000000"
   },
+  "request": {
+    "flow": "f1",
+    "deadline_ms": 10000,
+    "attrs": {}
+  },
   "level": "standard",
   "truncated": false,
   "slots": [

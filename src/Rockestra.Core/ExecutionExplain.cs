@@ -8,6 +8,11 @@ public sealed class ExecutionExplain
     private readonly ConcurrentDictionary<string, ExecExplainSlot> _slotById = new(StringComparer.Ordinal);
     private int _truncationCauses;
 
+    private string _requestFlowId = string.Empty;
+    private int _requestDeadlineMs;
+    private readonly object _requestAttrsLock = new();
+    private Dictionary<string, string?>? _requestAttrs;
+
     internal ExecutionExplain(ExplainLevel level, int maxAttemptsPerNode)
     {
         if (level == ExplainLevel.None)
@@ -37,6 +42,59 @@ public sealed class ExecutionExplain
     internal int MaxAttemptsPerNode { get; }
 
     internal IReadOnlyList<ExecExplainSlot> Slots => _slots;
+
+    internal string RequestFlowId => _requestFlowId;
+
+    internal int RequestDeadlineMs => Volatile.Read(ref _requestDeadlineMs);
+
+    internal void SetRequestSummary(string flowId, int deadlineMs)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(flowId);
+
+        if (deadlineMs < 0)
+        {
+            deadlineMs = 0;
+        }
+
+        _requestFlowId = flowId;
+        Volatile.Write(ref _requestDeadlineMs, deadlineMs);
+    }
+
+    internal KeyValuePair<string, string?>[] GetRequestAttrsSnapshot()
+    {
+        lock (_requestAttrsLock)
+        {
+            if (_requestAttrs is null || _requestAttrs.Count == 0)
+            {
+                return Array.Empty<KeyValuePair<string, string?>>();
+            }
+
+            var snapshot = new KeyValuePair<string, string?>[_requestAttrs.Count];
+            var i = 0;
+            foreach (var kvp in _requestAttrs)
+            {
+                snapshot[i++] = kvp;
+            }
+
+            return snapshot;
+        }
+    }
+
+    internal void TryRecordRequestAttr(string key, string? value)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(key);
+
+        if (string.IsNullOrEmpty(value))
+        {
+            value = null;
+        }
+
+        lock (_requestAttrsLock)
+        {
+            _requestAttrs ??= new Dictionary<string, string?>(StringComparer.Ordinal);
+            _requestAttrs.TryAdd(key, value);
+        }
+    }
 
     internal ExecExplainTruncationCause TruncationCauses
         => (ExecExplainTruncationCause)Volatile.Read(ref _truncationCauses);

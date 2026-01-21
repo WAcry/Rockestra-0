@@ -168,6 +168,13 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             {
                 var gateEval = GateEvaluator.Evaluate(policy.Gate, attrs);
                 execExplain?.RecordGateDecision(_slotId, callId, ExecExplainNodeKind.Call, gateEval.Decision, gateEval.Reason);
+                if (gateEval.Reason is ExecExplainGateReason.RolloutSubjectMissing or ExecExplainGateReason.RolloutIn or ExecExplainGateReason.RolloutOut)
+                {
+                    var hashAttr = policy.Gate.Rollout.HashAttr;
+                    var subject = attrs.TryGet(hashAttr, out var value) && !string.IsNullOrEmpty(value) ? value : null;
+                    execExplain?.RecordRequestAttr(hashAttr, subject);
+                }
+
                 telemetryTags.GateDecision = gateEval.IsInGate ? RockestraTelemetry.TagValues.In : RockestraTelemetry.TagValues.Out;
                 if (!gateEval.IsInGate)
                 {
@@ -188,6 +195,13 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             {
                 var sampling = ShadowExecution.Evaluate(shadow, attrs);
                 execExplain?.RecordShadowDecision(_slotId, callId, ExecExplainNodeKind.Call, sampling.Decision, sampling.Reason);
+                if (sampling.Reason is ExecExplainShadowReason.MissingSubject or ExecExplainShadowReason.DeterministicIn or ExecExplainShadowReason.DeterministicOut)
+                {
+                    var hashAttr = shadow.HashAttr;
+                    var subject = attrs.TryGet(hashAttr, out var value) && !string.IsNullOrEmpty(value) ? value : null;
+                    execExplain?.RecordRequestAttr(hashAttr, subject);
+                }
+
                 if (!sampling.IsSampled)
                 {
                     var outcome = Outcome<TOut>.Skipped(ShadowExecution.NotSampledCode);

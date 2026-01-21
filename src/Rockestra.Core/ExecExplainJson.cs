@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
@@ -13,19 +14,22 @@ public static class ExecExplainJson
     };
 
     public static string ExportJson(ExecutionExplain explain)
+        => ExportJson(explain, redactionPolicy: default);
+
+    public static string ExportJson(ExecutionExplain explain, ExecExplainRedactionPolicy redactionPolicy)
     {
         ArgumentNullException.ThrowIfNull(explain);
 
         var buffer = new ArrayBufferWriter<byte>(initialCapacity: 4 * 1024);
         using (var writer = new Utf8JsonWriter(buffer, s_writerOptions))
         {
-            Write(writer, explain);
+            Write(writer, explain, redactionPolicy);
         }
 
         return Encoding.UTF8.GetString(buffer.WrittenSpan);
     }
 
-    private static void Write(Utf8JsonWriter writer, ExecutionExplain explain)
+    private static void Write(Utf8JsonWriter writer, ExecutionExplain explain, ExecExplainRedactionPolicy redactionPolicy)
     {
         writer.WriteStartObject();
 
@@ -59,6 +63,11 @@ public static class ExecExplainJson
         writer.WriteString("trace_id", explain.TraceId);
         writer.WriteString("span_id", explain.SpanId);
         writer.WriteEndObject();
+
+        if (explain.Level >= ExplainLevel.Standard)
+        {
+            WriteRequest(writer, explain, redactionPolicy);
+        }
 
         writer.WriteString("level", ToLowerString(explain.Level));
 
@@ -96,6 +105,99 @@ public static class ExecExplainJson
         writer.WriteEndArray();
 
         writer.WriteEndObject();
+    }
+
+    private static void WriteRequest(Utf8JsonWriter writer, ExecutionExplain explain, ExecExplainRedactionPolicy redactionPolicy)
+    {
+        writer.WriteStartObject("request");
+        writer.WriteString("flow", explain.RequestFlowId);
+        writer.WriteNumber("deadline_ms", explain.RequestDeadlineMs);
+
+        writer.WriteStartObject("attrs");
+
+        var attrs = explain.GetRequestAttrsSnapshot();
+        if (attrs.Length == 1)
+        {
+            WriteRequestAttr(writer, attrs[0].Key, attrs[0].Value, redactionPolicy);
+        }
+        else if (attrs.Length > 1)
+        {
+            Array.Sort(attrs, static (a, b) => StringComparer.Ordinal.Compare(a.Key, b.Key));
+
+            for (var i = 0; i < attrs.Length; i++)
+            {
+                WriteRequestAttr(writer, attrs[i].Key, attrs[i].Value, redactionPolicy);
+            }
+        }
+
+        writer.WriteEndObject();
+        writer.WriteEndObject();
+    }
+
+    private static void WriteRequestAttr(Utf8JsonWriter writer, string key, string? value, ExecExplainRedactionPolicy redactionPolicy)
+    {
+        writer.WritePropertyName(key);
+
+        if (string.IsNullOrEmpty(value))
+        {
+            writer.WriteNullValue();
+            return;
+        }
+
+        writer.WriteStringValue(Redact(value, redactionPolicy));
+    }
+
+    private static string Redact(string value, ExecExplainRedactionPolicy policy)
+        => policy.Mode switch
+        {
+            ExecExplainRedactionMode.None => value,
+            ExecExplainRedactionMode.Redacted => "[redacted]",
+            _ => HashSha256(value),
+        };
+
+    private static string HashSha256(string value)
+    {
+        var utf8ByteCount = Encoding.UTF8.GetByteCount(value);
+        byte[]? rented = null;
+        var utf8 = utf8ByteCount <= 256
+            ? stackalloc byte[utf8ByteCount]
+            : (rented = ArrayPool<byte>.Shared.Rent(utf8ByteCount)).AsSpan(0, utf8ByteCount);
+
+        Encoding.UTF8.GetBytes(value.AsSpan(), utf8);
+
+        Span<byte> hash = stackalloc byte[32];
+        SHA256.HashData(utf8, hash);
+
+        Span<char> chars = stackalloc char[71];
+        chars[0] = 's';
+        chars[1] = 'h';
+        chars[2] = 'a';
+        chars[3] = '2';
+        chars[4] = '5';
+        chars[5] = '6';
+        chars[6] = ':';
+
+        WriteHexLower(hash, chars[7..]);
+        var result = new string(chars);
+
+        if (rented is not null)
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
+
+        return result;
+    }
+
+    private static void WriteHexLower(ReadOnlySpan<byte> bytes, Span<char> destination)
+    {
+        const string Hex = "0123456789abcdef";
+
+        for (var i = 0; i < bytes.Length; i++)
+        {
+            var b = bytes[i];
+            destination[i * 2] = Hex[b >> 4];
+            destination[i * 2 + 1] = Hex[b & 0xF];
+        }
     }
 
     private static void WriteSlot(Utf8JsonWriter writer, ExecExplainSlot slot, ExplainLevel level)

@@ -524,6 +524,13 @@ public static class PipelineSlotPlan
         {
             var gateEval = GateEvaluator.Evaluate(policy.Gate, attrs);
             execExplain?.RecordGateDecision(slotId, stepId, ExecExplainNodeKind.Step, gateEval.Decision, gateEval.Reason);
+            if (gateEval.Reason is ExecExplainGateReason.RolloutSubjectMissing or ExecExplainGateReason.RolloutIn or ExecExplainGateReason.RolloutOut)
+            {
+                var hashAttr = policy.Gate.Rollout.HashAttr;
+                var subject = attrs.TryGet(hashAttr, out var value) && !string.IsNullOrEmpty(value) ? value : null;
+                execExplain?.RecordRequestAttr(hashAttr, subject);
+            }
+
             telemetryTags.GateDecision = gateEval.IsInGate ? RockestraTelemetry.TagValues.In : RockestraTelemetry.TagValues.Out;
 
             if (!gateEval.IsInGate)
@@ -543,6 +550,12 @@ public static class PipelineSlotPlan
         {
             var sampling = ShadowExecution.Evaluate(shadow, attrs);
             execExplain?.RecordShadowDecision(slotId, stepId, ExecExplainNodeKind.Step, sampling.Decision, sampling.Reason);
+            if (sampling.Reason is ExecExplainShadowReason.MissingSubject or ExecExplainShadowReason.DeterministicIn or ExecExplainShadowReason.DeterministicOut)
+            {
+                var hashAttr = shadow.HashAttr;
+                var subject = attrs.TryGet(hashAttr, out var value) && !string.IsNullOrEmpty(value) ? value : null;
+                execExplain?.RecordRequestAttr(hashAttr, subject);
+            }
 
             if (!sampling.IsSampled)
             {

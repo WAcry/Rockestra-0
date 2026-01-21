@@ -109,6 +109,21 @@ internal sealed class ExecExplainSink : IRockestraSink
         _explain.PlanMetadata = metadata;
     }
 
+    internal void SetRequestSummary(string flowId, int deadlineMs)
+    {
+        _explain.SetRequestSummary(flowId, deadlineMs);
+    }
+
+    internal void RecordRequestAttr(string key, string? value)
+    {
+        if (_explain.Level < ExplainLevel.Standard)
+        {
+            return;
+        }
+
+        _explain.TryRecordRequestAttr(key, value);
+    }
+
     internal void SnapshotParallelSlot<TIn, TOut>(string flowId, ParallelSlotPlan<TIn, TOut> plan)
     {
         _ = flowId;
