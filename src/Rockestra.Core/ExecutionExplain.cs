@@ -281,6 +281,38 @@ internal sealed class ExecExplainNode
         attempt.Completed = true;
     }
 
+    public void RecordHedgeTriggered(int attemptOrdinal, int delayMs, int triggeredAfterMs)
+    {
+        if (attemptOrdinal <= 0)
+        {
+            return;
+        }
+
+        if (attemptOrdinal > _attempts.Length)
+        {
+            Interlocked.Increment(ref _droppedAttempts);
+            return;
+        }
+
+        if (delayMs < 0)
+        {
+            delayMs = 0;
+        }
+
+        if (triggeredAfterMs < 0)
+        {
+            triggeredAfterMs = 0;
+        }
+
+        UpdateMaxAttemptOrdinal(attemptOrdinal);
+
+        ref var attempt = ref _attempts[attemptOrdinal - 1];
+        attempt.Kind = AttemptKind.Hedge;
+        attempt.HedgeDelayMsValue = delayMs;
+        attempt.HedgeTriggeredAfterMsValue = triggeredAfterMs;
+        attempt.HedgeTriggered = true;
+    }
+
     public bool TryGetAttemptStartTimestamp(int attemptOrdinal, out long startTimestamp)
     {
         if (attemptOrdinal <= 0 || attemptOrdinal > _attempts.Length)
@@ -316,6 +348,9 @@ internal sealed class ExecExplainNode
         internal long StartTimestamp;
         internal bool Started;
         internal bool Completed;
+        internal bool HedgeTriggered;
+        internal int HedgeDelayMsValue;
+        internal int HedgeTriggeredAfterMsValue;
 
         public AttemptKind Kind;
         public int LatencyMs;
@@ -324,6 +359,10 @@ internal sealed class ExecExplainNode
 
         public bool IsStarted => Started;
         public bool IsCompleted => Completed;
+
+        public bool IsHedgeTriggered => HedgeTriggered;
+        public int HedgeDelayMs => HedgeDelayMsValue;
+        public int HedgeTriggeredAfterMs => HedgeTriggeredAfterMsValue;
     }
 }
 

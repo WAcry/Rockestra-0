@@ -61,6 +61,12 @@ internal sealed class ExecExplainSink : IRockestraSink
         if (typeof(TEvent) == typeof(WinnerChosen))
         {
             OnWinnerChosen(Unsafe.As<TEvent, WinnerChosen>(ref Unsafe.AsRef(in evt)));
+            return;
+        }
+
+        if (typeof(TEvent) == typeof(HedgeTriggered))
+        {
+            OnHedgeTriggered(Unsafe.As<TEvent, HedgeTriggered>(ref Unsafe.AsRef(in evt)));
         }
     }
 
@@ -293,6 +299,37 @@ internal sealed class ExecExplainSink : IRockestraSink
         }
 
         node.SetWinnerAttemptOrdinal(winner.WinnerAttemptOrdinal);
+    }
+
+    private void OnHedgeTriggered(in HedgeTriggered triggered)
+    {
+        var nodeKind = triggered.CallId is not null ? ExecExplainNodeKind.Call : ExecExplainNodeKind.Step;
+        var nodeId = triggered.CallId ?? triggered.StepId;
+        if (nodeId is null)
+        {
+            return;
+        }
+
+        if (!_nodes.TryGetValue(new NodeKey(triggered.SlotId, nodeId, nodeKind), out var node))
+        {
+            return;
+        }
+
+        var triggeredAfterMs = 0;
+        if (node.TryGetAttemptStartTimestamp(1, out var nodeStart) && nodeStart != 0)
+        {
+            var elapsed = _timeProvider.GetElapsedTime(nodeStart).TotalMilliseconds;
+            if (elapsed >= int.MaxValue)
+            {
+                triggeredAfterMs = int.MaxValue;
+            }
+            else if (elapsed > 0)
+            {
+                triggeredAfterMs = (int)elapsed;
+            }
+        }
+
+        node.RecordHedgeTriggered(triggered.AttemptOrdinal, triggered.DelayMs, triggeredAfterMs);
     }
 
     private bool TryAcquireSlotBudget()

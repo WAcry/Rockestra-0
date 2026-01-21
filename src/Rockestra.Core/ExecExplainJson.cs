@@ -214,6 +214,14 @@ public static class ExecExplainJson
             writer.WriteString("kind", ToLowerString(attempt.Kind));
             writer.WriteNumber("latency_ms", attempt.LatencyMs);
 
+            if (attempt.Kind == AttemptKind.Hedge && attempt.IsHedgeTriggered)
+            {
+                writer.WriteStartObject("hedge");
+                writer.WriteNumber("delay_ms", attempt.HedgeDelayMs);
+                writer.WriteNumber("triggered_after_ms", attempt.HedgeTriggeredAfterMs);
+                writer.WriteEndObject();
+            }
+
             writer.WriteStartObject("outcome");
             writer.WriteString("kind", ToLowerString(attempt.OutcomeKind));
 
