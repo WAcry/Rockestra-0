@@ -1,5 +1,7 @@
 namespace Rockestra.Core;
 
+using System.Diagnostics;
+
 public sealed class FlowHost
 {
     private readonly FlowRegistry _flows;
@@ -22,10 +24,29 @@ public sealed class FlowHost
         var (slotPlans, planMetadata) = CaptureRequestPlanSnapshot(flowContext);
         var flow = _flows.Get<TOut>(flowId);
 
+        var parentContext = Activity.Current?.Context ?? default;
+        Activity? flowActivity = null;
+        if (RockestraTelemetry.ActivitySource.HasListeners())
+        {
+            flowActivity = RockestraTelemetry.ActivitySource.StartActivity(
+                RockestraTelemetry.ActivityNames.Flow,
+                ActivityKind.Internal,
+                parentContext);
+            if (flowActivity is not null)
+            {
+                flowActivity.SetTag(RockestraTelemetry.AttributeKeys.FlowId, flowId);
+                RockestraTelemetry.ApplyPlanMetadata(flowActivity, in planMetadata);
+            }
+        }
+
+        var traceParentContext = flowActivity?.Context ?? parentContext;
+        var flowStartTimestamp = RockestraTelemetry.Metrics.FlowDurationMs.Enabled ? flowContext.TimeProvider.GetTimestamp() : 0;
+
         CancellationTokenSource? engineCts = null;
         FlowContext? engineFlow = null;
         FlowExecution? exec = null;
 
+        ValueTask<Outcome<TOut>> outcomeTask;
         try
         {
             engineCts = CancellationTokenSource.CreateLinkedTokenSource(flowContext.CancellationToken);
@@ -41,9 +62,9 @@ public sealed class FlowHost
                 PlanMetadata = planMetadata,
             };
 
-            exec = new FlowExecution();
+            exec = new FlowExecution(traceParentContext);
             var ctx = new BlueprintContext(flowId, engineFlow, _modules, exec);
-            var outcomeTask = flow(ctx);
+            outcomeTask = flow(ctx);
 
             if (outcomeTask.IsCompletedSuccessfully)
             {
@@ -54,13 +75,17 @@ public sealed class FlowHost
                 {
                     engineCts.Cancel();
                     engineCts.Dispose();
-                    return new ValueTask<Outcome<TOut>>(outcome);
+                    outcomeTask = new ValueTask<Outcome<TOut>>(outcome);
                 }
-
-                return AwaitDeferredShadowsAfterSyncOutcomeAsync(outcome, shadowTask, engineCts);
+                else
+                {
+                    outcomeTask = AwaitDeferredShadowsAfterSyncOutcomeAsync(outcome, shadowTask, engineCts);
+                }
             }
-
-            return AwaitWithExceptionBoundaryAndShadowAsync(outcomeTask, exec, engineFlow, engineCts, flowContext.CancellationToken);
+            else
+            {
+                outcomeTask = AwaitWithExceptionBoundaryAndShadowAsync(outcomeTask, exec, engineFlow, engineCts, flowContext.CancellationToken, flowActivity);
+            }
         }
         catch (OperationCanceledException)
         {
@@ -69,20 +94,29 @@ public sealed class FlowHost
                     ? Outcome<TOut>.Canceled()
                     : Outcome<TOut>.Fail(ErrorCodes.UnexpectedCancellation);
 
-            return AwaitDeferredShadowsAfterFailureAsync(outcome, exec, engineFlow, engineCts);
+            outcomeTask = AwaitDeferredShadowsAfterFailureAsync(outcome, exec, engineFlow, engineCts);
         }
-        catch (Exception)
+        catch (Exception ex)
         {
+            RockestraTelemetry.RecordException(flowActivity, ex);
             var outcome = Outcome<TOut>.Fail(ErrorCodes.UnhandledException);
-            return AwaitDeferredShadowsAfterFailureAsync(outcome, exec, engineFlow, engineCts);
+            outcomeTask = AwaitDeferredShadowsAfterFailureAsync(outcome, exec, engineFlow, engineCts);
         }
+
+        if (flowActivity is null && !RockestraTelemetry.Metrics.FlowOutcome.Enabled && !RockestraTelemetry.Metrics.FlowDurationMs.Enabled)
+        {
+            return outcomeTask;
+        }
+
+        return FinalizeFlowOutcomeTask(outcomeTask, flowActivity, flowStartTimestamp, flowContext.TimeProvider);
 
         static async ValueTask<Outcome<TOut>> AwaitWithExceptionBoundaryAndShadowAsync(
             ValueTask<Outcome<TOut>> outcomeTask,
             FlowExecution exec,
             FlowContext flow,
             CancellationTokenSource engineCts,
-            CancellationToken flowCancellationToken)
+            CancellationToken flowCancellationToken,
+            Activity? flowActivity)
         {
             Outcome<TOut> outcome;
             try
@@ -95,8 +129,9 @@ public sealed class FlowHost
                     ? Outcome<TOut>.Canceled()
                     : Outcome<TOut>.Fail(ErrorCodes.UnexpectedCancellation);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
+                RockestraTelemetry.RecordException(flowActivity, ex);
                 outcome = Outcome<TOut>.Fail(ErrorCodes.UnhandledException);
             }
             finally
@@ -119,6 +154,55 @@ public sealed class FlowHost
                 }
             }
 
+            return outcome;
+        }
+
+        static ValueTask<Outcome<TOut>> FinalizeFlowOutcomeTask(
+            ValueTask<Outcome<TOut>> task,
+            Activity? flowActivity,
+            long flowStartTimestamp,
+            TimeProvider timeProvider)
+        {
+            if (task.IsCompletedSuccessfully)
+            {
+                return new ValueTask<Outcome<TOut>>(FinalizeFlowOutcomeValue(task.Result, flowActivity, flowStartTimestamp, timeProvider));
+            }
+
+            return AwaitFinalizeAsync(task, flowActivity, flowStartTimestamp, timeProvider);
+
+            static async ValueTask<Outcome<TOut>> AwaitFinalizeAsync(
+                ValueTask<Outcome<TOut>> task,
+                Activity? flowActivity,
+                long flowStartTimestamp,
+                TimeProvider timeProvider)
+            {
+                Outcome<TOut> outcome;
+                try
+                {
+                    outcome = await task.ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    RockestraTelemetry.RecordException(flowActivity, ex);
+                    outcome = Outcome<TOut>.Fail(ErrorCodes.UnhandledException);
+                }
+
+                return FinalizeFlowOutcomeValue(outcome, flowActivity, flowStartTimestamp, timeProvider);
+            }
+        }
+
+        static Outcome<TOut> FinalizeFlowOutcomeValue(
+            Outcome<TOut> outcome,
+            Activity? flowActivity,
+            long flowStartTimestamp,
+            TimeProvider timeProvider)
+        {
+            RockestraTelemetry.ApplyOutcome(flowActivity, outcome.Kind, outcome.Code);
+
+            var durationMs = flowStartTimestamp == 0 ? 0 : timeProvider.GetElapsedTime(flowStartTimestamp).TotalMilliseconds;
+            RockestraTelemetry.RecordFlowMetrics(durationMs, outcome.Kind);
+
+            flowActivity?.Dispose();
             return outcome;
         }
 

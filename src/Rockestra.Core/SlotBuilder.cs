@@ -1,5 +1,7 @@
 namespace Rockestra.Core;
 
+using System.Diagnostics;
+
 public readonly struct SlotBuilder
 {
     private readonly string _flowId;
@@ -92,18 +94,43 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
         BulkheadLimiter? firstLimitBulkheadLimiter = null;
         Dictionary<string, BulkheadLimiter>? limitKeyToLimiter = null;
 
+        var traceParentContext = _exec.TraceParentContext;
+        var ambientActivity = Activity.Current;
+        var emitCallTracing = RockestraTelemetry.ActivitySource.HasListeners();
+
         for (var i = 0; i < calls.Length; i++)
         {
             var call = calls[i];
             var callId = call.CallId;
             var moduleTypeId = call.ModuleTypeId;
+
+            Activity? callActivity = null;
+            if (emitCallTracing)
+            {
+                callActivity = RockestraTelemetry.ActivitySource.StartActivity(
+                    RockestraTelemetry.ActivityNames.Call,
+                    ActivityKind.Internal,
+                    traceParentContext);
+                if (callActivity is not null)
+                {
+                    callActivity.SetTag(RockestraTelemetry.AttributeKeys.FlowId, _flowId);
+                    callActivity.SetTag(RockestraTelemetry.AttributeKeys.SlotId, _slotId);
+                    callActivity.SetTag(RockestraTelemetry.AttributeKeys.CallId, callId);
+                    callActivity.SetTag(RockestraTelemetry.AttributeKeys.ModuleTypeId, moduleTypeId);
+                }
+
+                Activity.Current = ambientActivity;
+            }
+
             if (!call.Enabled)
             {
+                var outcome = Outcome<TOut>.Skipped(OutcomeCodes.Disabled);
                 results[i] = new CallOutcome<TOut>(
                     callId,
                     moduleTypeId,
                     latencyMs: 0,
-                    Outcome<TOut>.Skipped(OutcomeCodes.Disabled));
+                    outcome);
+                FinalizeCallTelemetry(callActivity, durationMs: 0, in outcome);
                 continue;
             }
 
@@ -111,11 +138,13 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
 
             if (policy.Gate.IsEnabled && !GateEvaluator.IsInGate(policy.Gate, attrs))
             {
+                var outcome = Outcome<TOut>.Skipped(OutcomeCodes.GateOut);
                 results[i] = new CallOutcome<TOut>(
                     callId,
                     moduleTypeId,
                     latencyMs: 0,
-                    Outcome<TOut>.Skipped(OutcomeCodes.GateOut));
+                    outcome);
+                FinalizeCallTelemetry(callActivity, durationMs: 0, in outcome);
                 continue;
             }
 
@@ -123,22 +152,26 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             var isShadow = shadow.IsEnabled;
             if (isShadow && !ShadowExecution.IsSampled(shadow, attrs))
             {
+                var outcome = Outcome<TOut>.Skipped(ShadowExecution.NotSampledCode);
                 results[i] = new CallOutcome<TOut>(
                     callId,
                     moduleTypeId,
                     latencyMs: 0,
-                    Outcome<TOut>.Skipped(ShadowExecution.NotSampledCode));
+                    outcome);
+                FinalizeCallTelemetry(callActivity, durationMs: 0, in outcome);
                 continue;
             }
 
             var remainingMs = GetRemainingBudgetMs(time, _flow.Deadline);
             if (remainingMs <= 0)
             {
+                var outcome = Outcome<TOut>.Skipped(isShadow ? ShadowExecution.BudgetExceededCode : OutcomeCodes.DeadlineExceeded);
                 results[i] = new CallOutcome<TOut>(
                     callId,
                     moduleTypeId,
                     latencyMs: 0,
-                    Outcome<TOut>.Skipped(isShadow ? ShadowExecution.BudgetExceededCode : OutcomeCodes.DeadlineExceeded));
+                    outcome);
+                FinalizeCallTelemetry(callActivity, durationMs: 0, in outcome);
                 continue;
             }
 
@@ -241,11 +274,14 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                         shadowFlowCancellationRegistration.Dispose();
                         ctsPool.Return(shadowCts);
 
+                        var shadowOutcome = shadowOutcomeTask.Result;
+                        var durationMs = time.GetElapsedTime(shadowStartTimestamp).TotalMilliseconds;
                         results[i] = new CallOutcome<TOut>(
                             callId,
                             moduleTypeId,
-                            latencyMs: (int)time.GetElapsedTime(shadowStartTimestamp).TotalMilliseconds,
-                            shadowOutcomeTask.Result);
+                            latencyMs: (int)durationMs,
+                            shadowOutcome);
+                        FinalizeCallTelemetry(callActivity, durationMs: durationMs, in shadowOutcome);
                         continue;
                     }
 
@@ -255,11 +291,13 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                     {
                         _exec.Shadows.Register(shadowTask, shadowCts, shadowFlowCancellationRegistration, shadow.CapMs);
 
+                        var outcome = Outcome<TOut>.Skipped(ShadowExecution.DeferredCode);
                         results[i] = new CallOutcome<TOut>(
                             callId,
                             moduleTypeId,
                             latencyMs: 0,
-                            Outcome<TOut>.Skipped(ShadowExecution.DeferredCode));
+                            outcome);
+                        FinalizeCallTelemetry(callActivity, durationMs: 0, in outcome);
                         continue;
                     }
 
@@ -276,7 +314,8 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                         shadow.CapMs,
                         _exec,
                         _flow,
-                        time);
+                        time,
+                        callActivity);
                     continue;
                 }
                 catch
@@ -284,11 +323,13 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                     shadowFlowCancellationRegistration.Dispose();
                     ctsPool.Return(shadowCts);
 
+                    var outcome = Outcome<TOut>.Skipped(ErrorCodes.UnhandledException);
                     results[i] = new CallOutcome<TOut>(
                         callId,
                         moduleTypeId,
                         latencyMs: 0,
-                        Outcome<TOut>.Skipped(ErrorCodes.UnhandledException));
+                        outcome);
+                    FinalizeCallTelemetry(callActivity, durationMs: 0, in outcome);
                     continue;
                 }
             }
@@ -310,11 +351,13 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
 
                         if (memoOutcomeTask.IsCompletedSuccessfully)
                         {
+                            var memoOutcome = memoOutcomeTask.Result;
                             results[i] = new CallOutcome<TOut>(
                                 callId,
                                 moduleTypeId,
                                 latencyMs: (int)time.GetElapsedTime(memoStartTimestamp).TotalMilliseconds,
-                                memoOutcomeTask.Result);
+                                memoOutcome);
+                            FinalizeCallTelemetry(callActivity, durationMs: time.GetElapsedTime(memoStartTimestamp).TotalMilliseconds, in memoOutcome);
                             continue;
                         }
 
@@ -326,7 +369,8 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                             moduleTypeId,
                             memoStartTimestamp,
                             memoOutcomeTask,
-                            time);
+                            time,
+                            callActivity);
                         continue;
                     }
 
@@ -338,11 +382,13 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
 
                         if (memoOutcomeTask.IsCompletedSuccessfully)
                         {
+                            var memoOutcome = memoOutcomeTask.Result;
                             results[i] = new CallOutcome<TOut>(
                                 callId,
                                 moduleTypeId,
                                 latencyMs: (int)time.GetElapsedTime(memoStartTimestamp).TotalMilliseconds,
-                                memoOutcomeTask.Result);
+                                memoOutcome);
+                            FinalizeCallTelemetry(callActivity, durationMs: time.GetElapsedTime(memoStartTimestamp).TotalMilliseconds, in memoOutcome);
                             continue;
                         }
 
@@ -354,18 +400,21 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                             moduleTypeId,
                             memoStartTimestamp,
                             memoOutcomeTask,
-                            time);
+                            time,
+                            callActivity);
                         continue;
                     }
                 }
                 else if (_exec.Memo.TryGetCompletedTask<TOut>(memoKey, out var memoTask))
                 {
                     var memoStartTimestamp = time.GetTimestamp();
+                    var memoOutcome = memoTask.Result;
                     results[i] = new CallOutcome<TOut>(
                         callId,
                         moduleTypeId,
                         latencyMs: (int)time.GetElapsedTime(memoStartTimestamp).TotalMilliseconds,
-                        memoTask.Result);
+                        memoOutcome);
+                    FinalizeCallTelemetry(callActivity, durationMs: time.GetElapsedTime(memoStartTimestamp).TotalMilliseconds, in memoOutcome);
                     continue;
                 }
                 else
@@ -452,11 +501,13 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                     _exec.Memo.TryAddCompleted(memoKey!, outcome);
                 }
 
+                var durationMs = time.GetElapsedTime(startTimestamp).TotalMilliseconds;
                 results[i] = new CallOutcome<TOut>(
                     callId,
                     moduleTypeId,
-                    latencyMs: (int)time.GetElapsedTime(startTimestamp).TotalMilliseconds,
+                    latencyMs: (int)durationMs,
                     outcome);
+                FinalizeCallTelemetry(callActivity, durationMs: durationMs, in outcome);
                 continue;
             }
 
@@ -473,7 +524,8 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                 moduleTypeId,
                 startTimestamp,
                 outcomeTask,
-                time);
+                time,
+                callActivity);
         }
 
         if (pendingCount == 0)
@@ -491,14 +543,14 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             string moduleTypeId,
             long startTimestamp,
             ValueTask<Outcome<TOut>> outcomeTask,
-            TimeProvider time)
+            TimeProvider time,
+            Activity? callActivity)
         {
             var outcome = await outcomeTask.ConfigureAwait(false);
-            results[index] = new CallOutcome<TOut>(
-                callId,
-                moduleTypeId,
-                latencyMs: (int)time.GetElapsedTime(startTimestamp).TotalMilliseconds,
-                outcome);
+
+            var durationMs = time.GetElapsedTime(startTimestamp).TotalMilliseconds;
+            results[index] = new CallOutcome<TOut>(callId, moduleTypeId, latencyMs: (int)durationMs, outcome);
+            FinalizeCallTelemetry(callActivity, durationMs: durationMs, in outcome);
         }
 
         static async ValueTask AwaitJoinAndSetShadowAsync(
@@ -513,7 +565,8 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             int capMs,
             FlowExecution exec,
             FlowContext flow,
-            TimeProvider time)
+            TimeProvider time,
+            Activity? callActivity)
         {
             await exec.Shadows.JoinOneAsync(shadowTask, shadowCts, shadowFlowCancellationRegistration, capMs, flow).ConfigureAwait(false);
 
@@ -527,11 +580,13 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
                 outcome = Outcome<TOut>.Fail(ErrorCodes.UnhandledException);
             }
 
+            var durationMs = time.GetElapsedTime(startTimestamp).TotalMilliseconds;
             results[index] = new CallOutcome<TOut>(
                 callId,
                 moduleTypeId,
-                latencyMs: (int)time.GetElapsedTime(startTimestamp).TotalMilliseconds,
+                latencyMs: (int)durationMs,
                 outcome);
+            FinalizeCallTelemetry(callActivity, durationMs: durationMs, in outcome);
         }
 
         static async ValueTask<CallOutcome<TOut>[]> AwaitPendingAndRecordAsync(
@@ -1637,6 +1692,13 @@ public readonly struct ParallelSlotInvoker<TIn, TOut>
             var outcome = await task.ConfigureAwait(false);
             store.TryAddCompleted(key, outcome);
             return outcome;
+        }
+
+        static void FinalizeCallTelemetry(Activity? callActivity, double durationMs, in Outcome<TOut> outcome)
+        {
+            RockestraTelemetry.ApplyOutcome(callActivity, outcome.Kind, outcome.Code);
+            RockestraTelemetry.RecordCallMetrics(durationMs, outcome.Kind);
+            callActivity?.Dispose();
         }
     }
 }

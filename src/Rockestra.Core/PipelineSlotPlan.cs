@@ -1,5 +1,7 @@
 namespace Rockestra.Core;
 
+using System.Diagnostics;
+
 public static class PipelineSlotPlan
 {
     public static Builder<TStart, TStart> Create<TStart>(string slotId, int maxConcurrency = 0)
@@ -373,6 +375,37 @@ public static class PipelineSlotPlan
         FlowExecution exec)
         where TArgs : notnull
     {
+        var stepStartTimestamp = RockestraTelemetry.Metrics.CallDurationMs.Enabled ? flow.TimeProvider.GetTimestamp() : 0;
+
+        var ambientActivity = Activity.Current;
+        Activity? stepActivity = null;
+        if (RockestraTelemetry.ActivitySource.HasListeners())
+        {
+            stepActivity = RockestraTelemetry.ActivitySource.StartActivity(
+                RockestraTelemetry.ActivityNames.Step,
+                ActivityKind.Internal,
+                exec.TraceParentContext);
+            if (stepActivity is not null)
+            {
+                stepActivity.SetTag(RockestraTelemetry.AttributeKeys.FlowId, flowId);
+                stepActivity.SetTag(RockestraTelemetry.AttributeKeys.SlotId, slotId);
+                stepActivity.SetTag(RockestraTelemetry.AttributeKeys.StepId, stepId);
+                stepActivity.SetTag(RockestraTelemetry.AttributeKeys.ModuleTypeId, moduleTypeId);
+            }
+
+            Activity.Current = ambientActivity;
+        }
+
+        var emitTelemetry = stepActivity is not null || RockestraTelemetry.Metrics.CallOutcome.Enabled || RockestraTelemetry.Metrics.CallDurationMs.Enabled;
+
+        ValueTask<Outcome<TOut>> ReturnOutcome(Outcome<TOut> outcome)
+            => emitTelemetry
+                ? new ValueTask<Outcome<TOut>>(FinalizeStepOutcomeValue(outcome, stepActivity, stepStartTimestamp, flow.TimeProvider))
+                : new ValueTask<Outcome<TOut>>(outcome);
+
+        ValueTask<Outcome<TOut>> ReturnTask(ValueTask<Outcome<TOut>> task)
+            => emitTelemetry ? FinalizeStepOutcomeTask(task, stepActivity, stepStartTimestamp, flow.TimeProvider) : task;
+
         var shadow = policy.Shadow;
         var isShadow = shadow.IsEnabled;
 
@@ -384,10 +417,11 @@ public static class PipelineSlotPlan
             if (typeof(TIn) == typeof(TOut))
             {
                 var value = System.Runtime.CompilerServices.Unsafe.As<TIn, TOut>(ref input);
-                return new ValueTask<Outcome<TOut>>(inputKind == OutcomeKind.Fallback ? Outcome<TOut>.Fallback(value) : Outcome<TOut>.Ok(value));
+                var outcome = inputKind == OutcomeKind.Fallback ? Outcome<TOut>.Fallback(value) : Outcome<TOut>.Ok(value);
+                return ReturnOutcome(outcome);
             }
 
-            return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Skipped(OutcomeCodes.GateOut));
+            return ReturnOutcome(Outcome<TOut>.Skipped(OutcomeCodes.GateOut));
         }
 
         if (isShadow && !ShadowExecution.IsSampled(shadow, attrs))
@@ -395,10 +429,11 @@ public static class PipelineSlotPlan
             if (typeof(TIn) == typeof(TOut))
             {
                 var value = System.Runtime.CompilerServices.Unsafe.As<TIn, TOut>(ref input);
-                return new ValueTask<Outcome<TOut>>(inputKind == OutcomeKind.Fallback ? Outcome<TOut>.Fallback(value) : Outcome<TOut>.Ok(value));
+                var outcome = inputKind == OutcomeKind.Fallback ? Outcome<TOut>.Fallback(value) : Outcome<TOut>.Ok(value);
+                return ReturnOutcome(outcome);
             }
 
-            return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Skipped(ShadowExecution.NotSampledCode));
+            return ReturnOutcome(Outcome<TOut>.Skipped(ShadowExecution.NotSampledCode));
         }
 
         var remainingMs = GetRemainingBudgetMs(flow.TimeProvider, flow.Deadline);
@@ -409,13 +444,14 @@ public static class PipelineSlotPlan
                 if (typeof(TIn) == typeof(TOut))
                 {
                     var value = System.Runtime.CompilerServices.Unsafe.As<TIn, TOut>(ref input);
-                    return new ValueTask<Outcome<TOut>>(inputKind == OutcomeKind.Fallback ? Outcome<TOut>.Fallback(value) : Outcome<TOut>.Ok(value));
+                    var outcome = inputKind == OutcomeKind.Fallback ? Outcome<TOut>.Fallback(value) : Outcome<TOut>.Ok(value);
+                    return ReturnOutcome(outcome);
                 }
 
-                return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Skipped(ShadowExecution.BudgetExceededCode));
+                return ReturnOutcome(Outcome<TOut>.Skipped(ShadowExecution.BudgetExceededCode));
             }
 
-            return new ValueTask<Outcome<TOut>>(Outcome<TOut>.Skipped(OutcomeCodes.DeadlineExceeded));
+            return ReturnOutcome(Outcome<TOut>.Skipped(OutcomeCodes.DeadlineExceeded));
         }
 
         var desiredTimeoutMs = (isShadow && shadow.TimeoutMs > 0) ? shadow.TimeoutMs : policy.TimeoutMs;
@@ -424,8 +460,12 @@ public static class PipelineSlotPlan
         {
             if (typeof(TIn) != typeof(TOut))
             {
-                throw new InvalidOperationException(
+                var exception = new InvalidOperationException(
                     $"Shadow pipeline steps must not change types. step_id='{stepId}', module_type_id='{moduleTypeId}', in='{typeof(TIn).Name}', out='{typeof(TOut).Name}'.");
+
+                RockestraTelemetry.RecordException(stepActivity, exception);
+                stepActivity?.Dispose();
+                throw exception;
             }
 
             var passThroughValue = System.Runtime.CompilerServices.Unsafe.As<TIn, TOut>(ref input);
@@ -460,8 +500,8 @@ public static class PipelineSlotPlan
                     flowCancellationRegistration.Dispose();
                     ctsPool.Return(shadowCts);
 
-                    return new ValueTask<Outcome<TOut>>(
-                        inputKind == OutcomeKind.Fallback ? Outcome<TOut>.Fallback(passThroughValue) : Outcome<TOut>.Ok(passThroughValue));
+                    var outcome = inputKind == OutcomeKind.Fallback ? Outcome<TOut>.Fallback(passThroughValue) : Outcome<TOut>.Ok(passThroughValue);
+                    return ReturnOutcome(outcome);
                 }
 
                 var shadowTask = shadowOutcomeTask.AsTask();
@@ -469,19 +509,19 @@ public static class PipelineSlotPlan
                 if (shadow.Join == ShadowJoinMode.FlowEnd)
                 {
                     exec.Shadows.Register(shadowTask, shadowCts, flowCancellationRegistration, shadow.CapMs);
-                    return new ValueTask<Outcome<TOut>>(
-                        inputKind == OutcomeKind.Fallback ? Outcome<TOut>.Fallback(passThroughValue) : Outcome<TOut>.Ok(passThroughValue));
+                    var outcome = inputKind == OutcomeKind.Fallback ? Outcome<TOut>.Fallback(passThroughValue) : Outcome<TOut>.Ok(passThroughValue);
+                    return ReturnOutcome(outcome);
                 }
 
-                return AwaitJoinAndReturnAsync(exec, shadowTask, shadowCts, flowCancellationRegistration, shadow.CapMs, flow, passThroughValue, inputKind);
+                return ReturnTask(AwaitJoinAndReturnAsync(exec, shadowTask, shadowCts, flowCancellationRegistration, shadow.CapMs, flow, passThroughValue, inputKind));
             }
             catch
             {
                 flowCancellationRegistration.Dispose();
                 ctsPool.Return(shadowCts);
 
-                return new ValueTask<Outcome<TOut>>(
-                    inputKind == OutcomeKind.Fallback ? Outcome<TOut>.Fallback(passThroughValue) : Outcome<TOut>.Ok(passThroughValue));
+                var outcome = inputKind == OutcomeKind.Fallback ? Outcome<TOut>.Fallback(passThroughValue) : Outcome<TOut>.Ok(passThroughValue);
+                return ReturnOutcome(outcome);
             }
 
             static async ValueTask<Outcome<TOut>> AwaitJoinAndReturnAsync(
@@ -507,21 +547,21 @@ public static class PipelineSlotPlan
             {
                 if (exec.Memo.TryGetTask<TOut>(memoKey, out var memoTask))
                 {
-                    return new ValueTask<Outcome<TOut>>(memoTask);
+                    return ReturnTask(new ValueTask<Outcome<TOut>>(memoTask));
                 }
 
                 var memoTcs = exec.Memo.GetOrAddSingleflight<TOut>(memoKey, out memoTask, out var isLeader);
                 if (!isLeader)
                 {
-                    return new ValueTask<Outcome<TOut>>(memoTask);
+                    return ReturnTask(new ValueTask<Outcome<TOut>>(memoTask));
                 }
 
-                return ExecuteAndSetMemoAsync(memoTcs!, flowId, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs);
+                return ReturnTask(ExecuteAndSetMemoAsync(memoTcs!, flowId, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs));
             }
 
             if (exec.Memo.TryGetCompletedTask<TOut>(memoKey, out var completedTask))
             {
-                return new ValueTask<Outcome<TOut>>(completedTask);
+                return ReturnTask(new ValueTask<Outcome<TOut>>(completedTask));
             }
 
             var outcomeTask = ExecuteCoreWithRetryAsync<TArgs, TIn, TOut>(flowId, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs);
@@ -529,13 +569,60 @@ public static class PipelineSlotPlan
             {
                 var outcome = outcomeTask.Result;
                 exec.Memo.TryAddCompleted(memoKey, outcome);
-                return new ValueTask<Outcome<TOut>>(outcome);
+                return ReturnOutcome(outcome);
             }
 
-            return ExecuteAndStoreCompletedMemoAsync(outcomeTask, exec.Memo, memoKey);
+            return ReturnTask(ExecuteAndStoreCompletedMemoAsync(outcomeTask, exec.Memo, memoKey));
         }
 
-        return ExecuteCoreWithRetryAsync<TArgs, TIn, TOut>(flowId, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs);
+        return ReturnTask(ExecuteCoreWithRetryAsync<TArgs, TIn, TOut>(flowId, slotId, slotMaxConcurrency, stepId, moduleTypeId, args, policy, desiredTimeoutMs, input, flow, modules, exec, remainingMs));
+
+        static ValueTask<Outcome<TOut>> FinalizeStepOutcomeTask(
+            ValueTask<Outcome<TOut>> task,
+            Activity? stepActivity,
+            long stepStartTimestamp,
+            TimeProvider timeProvider)
+        {
+            if (task.IsCompletedSuccessfully)
+            {
+                return new ValueTask<Outcome<TOut>>(FinalizeStepOutcomeValue(task.Result, stepActivity, stepStartTimestamp, timeProvider));
+            }
+
+            return AwaitFinalizeAsync(task, stepActivity, stepStartTimestamp, timeProvider);
+
+            static async ValueTask<Outcome<TOut>> AwaitFinalizeAsync(
+                ValueTask<Outcome<TOut>> task,
+                Activity? stepActivity,
+                long stepStartTimestamp,
+                TimeProvider timeProvider)
+            {
+                Outcome<TOut> outcome;
+                try
+                {
+                    outcome = await task.ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    RockestraTelemetry.RecordException(stepActivity, ex);
+                    outcome = Outcome<TOut>.Fail(ErrorCodes.UnhandledException);
+                }
+
+                return FinalizeStepOutcomeValue(outcome, stepActivity, stepStartTimestamp, timeProvider);
+            }
+        }
+
+        static Outcome<TOut> FinalizeStepOutcomeValue(
+            Outcome<TOut> outcome,
+            Activity? stepActivity,
+            long stepStartTimestamp,
+            TimeProvider timeProvider)
+        {
+            RockestraTelemetry.ApplyOutcome(stepActivity, outcome.Kind, outcome.Code);
+            var durationMs = stepStartTimestamp == 0 ? 0 : timeProvider.GetElapsedTime(stepStartTimestamp).TotalMilliseconds;
+            RockestraTelemetry.RecordCallMetrics(durationMs, outcome.Kind);
+            stepActivity?.Dispose();
+            return outcome;
+        }
     }
 
     private static async ValueTask<Outcome<TOut>> ExecuteAndSetMemoAsync<TArgs, TIn, TOut>(

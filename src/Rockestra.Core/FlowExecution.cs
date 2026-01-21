@@ -1,7 +1,16 @@
 namespace Rockestra.Core;
 
+using System.Diagnostics;
+
 internal sealed class FlowExecution
 {
+    public FlowExecution(in ActivityContext traceParentContext)
+    {
+        TraceParentContext = traceParentContext;
+    }
+
+    public ActivityContext TraceParentContext { get; }
+
     private MemoStore? _memo;
     private BulkheadStore? _bulkheads;
     private ShadowCoordinator? _shadows;
